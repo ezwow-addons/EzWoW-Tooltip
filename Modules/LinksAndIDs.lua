@@ -94,6 +94,9 @@ end
 
 platformHelper.AddTooltipPostCall("Item", "OnTooltipSetItem", function(tip, data)
     if not addon.IsDecoratableTooltip(tip) then return end
+    -- the game's one-line "retrieving" answer for an item shown in full a moment ago: its rows stay
+    -- (Core/Base.lua KeepItemLines); before anything of this addon is added
+    if addon.KeepItemLines then pcall(addon.KeepItemLines, tip, data) end
     local _, link = platformHelper.GetTooltipItem(tip, data)
     if link then
         bus:trigger("tooltip:item", tip, link)

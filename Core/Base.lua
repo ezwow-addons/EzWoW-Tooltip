@@ -566,6 +566,112 @@ function TooltipEngine.FillLines(tipFrame, key, compute)
     return false
 end
 
+-- The game sometimes answers the refill of an item tooltip it showed in full a moment ago with nothing but
+-- the red "Retrieving item information" line (it lets go of the item's data for a moment and takes it up
+-- again). A bag slot's tooltip, filled again every 0.2 s while the mouse rests on it, then turned into that
+-- one line and back, shrinking and growing each time (2026-11-29 user video: 늘푸른 주머니, five times in
+-- three seconds; the dev check saw the same on character slots, quest rewards and chat links).
+-- The rows the game put on a tooltip for an item are remembered at each full fill. When the same item on
+-- the same owner then comes as that one line, the remembered rows take its place (the first row written
+-- over, the rest added the way they were), and this addon's lines follow as on any fill. Kept for
+-- STUB_KEEP_FOR seconds after the last full fill: an item whose data really is not there shows the game's line.
+local STUB_KEEP_FOR = 3.0
+local LONG_ROW = 60                             -- bytes: a row this long with no game line to tell wraps
+local fullLooks = PlatformBridge.weakTable()    -- tooltip -> { owner, id, at, n, rows }
+TooltipEngine.stubKept = { count = 0 }          -- how often, when and for which item (dev check)
+
+-- -> true: the tooltip came as the one-line answer and has its last full rows again
+function TooltipEngine.KeepItemLines(tipFrame, tooltipData)
+    local stub = _G.RETRIEVING_ITEM_INFO
+    if type(tipFrame) ~= "table" or type(tooltipData) ~= "table" or type(tooltipData.lines) ~= "table"
+        or type(stub) ~= "string" or stub == "" then return false end
+    local tipName = tipFrame.GetName and PlatformBridge.nosecret(tipFrame:GetName())
+    local first = tooltipData.lines[1]
+    local firstText = type(first) == "table" and first.leftText or nil
+    local id = tooltipData.id
+    if type(tipName) ~= "string" or PlatformBridge.anysecret(firstText, id) or type(firstText) ~= "string" then return false end
+    id = tonumber(id)
+    local okNum, count = pcall(tipFrame.NumLines, tipFrame)
+    count = okNum and tonumber(PlatformBridge.nosecret(count)) or nil
+    local okOwner, owner = pcall(tipFrame.GetOwner, tipFrame)
+    owner = okOwner and owner or nil
+    local titleRegion = attributionRegions(tipFrame, tipName, 1)
+    local shownFirst = titleRegion and titleRegion:GetText()
+    -- only a tooltip that starts with this item (not one the item was added to, below other lines)
+    if not id or not count or count < 1 or PlatformBridge.issecret(shownFirst) or shownFirst ~= firstText then return false end
+    local now = GetTime and GetTime() or 0
+
+    if firstText ~= stub then
+        -- a full fill: its rows as they are now (the game's, before this addon adds its own)
+        local look = fullLooks[tipFrame]
+        if not look then look = { rows = {} }; fullLooks[tipFrame] = look end
+        look.n = 0
+        for index = 1, count do
+            local leftRegion, rightRegion = attributionRegions(tipFrame, tipName, index)
+            if not leftRegion then return false end
+            local leftText = leftRegion:GetText()
+            local lr, lg, lb = leftRegion:GetTextColor()
+            local rightText, rr, rg, rb, rightShown
+            if rightRegion then
+                rightText = rightRegion:GetText()
+                rr, rg, rb = rightRegion:GetTextColor()
+                rightShown = rightRegion:IsShown()
+            end
+            if PlatformBridge.anysecret(leftText, lr, lg, lb, rightText, rr, rg, rb) then return false end
+            local row = look.rows[index]
+            if not row then row = { leftColor = {}, rightColor = {} }; look.rows[index] = row end
+            row.leftText, row.leftShown = leftText, leftRegion:IsShown() and true or false
+            row.leftColor[1], row.leftColor[2], row.leftColor[3], row.leftColor[4] = lr or 1, lg or 1, lb or 1, 1
+            row.rightText, row.rightShown = rightText, rightShown and true or false
+            row.rightColor[1], row.rightColor[2], row.rightColor[3], row.rightColor[4] = rr or 1, rg or 1, rb or 1, 1
+            -- (how the row was added is not readable from the row: CanWordWrap() is true for every row here)
+            row.wrap = (type(leftText) == "string" and #leftText >= LONG_ROW) or nil
+            row.offset = nil
+        end
+        -- wrap and indent of the game's own lines: from the line data (it carries the row it went to)
+        local sameCount = #tooltipData.lines == count
+        for position, lineData in ipairs(tooltipData.lines) do
+            if type(lineData) == "table" then
+                local index = tonumber(PlatformBridge.nosecret(lineData.lineIndex)) or (sameCount and position) or nil
+                local row = index and index <= count and look.rows[index]
+                if row then
+                    row.wrap = PlatformBridge.nosecret(lineData.wrapText) == true or nil
+                    row.offset = tonumber(PlatformBridge.nosecret(lineData.leftOffset))
+                end
+            end
+        end
+        look.owner, look.id, look.at, look.n = owner, id, now, count
+        return false
+    end
+
+    -- the one-line answer
+    local look = fullLooks[tipFrame]
+    if not look or (look.n or 0) < 2 or look.id ~= id or look.owner ~= owner
+        or now < look.at or now - look.at > STUB_KEEP_FOR then return false end
+    for index = 1, math.min(count, look.n) do
+        writeLine(tipFrame, tipName, index, look.rows[index])
+    end
+    for index = count + 1, look.n do
+        local row = look.rows[index]
+        local leftColor, rightColor = row.leftColor, row.rightColor
+        local leftText = type(row.leftText) == "string" and row.leftText or " "
+        if row.rightShown and type(row.rightText) == "string" and row.rightText ~= "" then
+            tipFrame:AddDoubleLine(leftText, row.rightText, leftColor[1], leftColor[2], leftColor[3],
+                rightColor[1], rightColor[2], rightColor[3])
+        else
+            tipFrame:AddLine(leftText, leftColor[1], leftColor[2], leftColor[3], row.wrap, row.offset)
+        end
+    end
+    if count > 1 then
+        -- rows written over keep the font of what they held: sized for what they hold now
+        local sizer = _G.EzWoWTooltipTagSizer
+        if sizer and sizer.Refit then pcall(sizer.Refit, tipFrame) end
+    end
+    local kept = TooltipEngine.stubKept
+    kept.count, kept.at, kept.id = (kept.count or 0) + 1, now, id
+    return true
+end
+
 -- A group token ("party1") can be locked inside instances while the same person
 -- read through "mouseover" / "target" / "focus" is not. Returns a readable token
 -- for the same unit, or the original one.

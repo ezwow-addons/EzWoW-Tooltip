@@ -1,7 +1,7 @@
-# v2.0.52
+# v2.0.53
 
 ### 한국어
-- 게임에서 새로 확인한 데이터(이름 정보)를 반영했습니다.
+- 아이템 툴팁이 검색 중 표시로 잠깐 바뀌던 문제를 수정하고 퀘스트 보상 출처와 이름을 보강했습니다.
 
 ### English
-- Added newly confirmed data from the game (names).
+- Fixed item tooltips briefly switching to a loading line and updated quest reward sources and names.
