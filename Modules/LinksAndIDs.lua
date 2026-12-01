@@ -49,15 +49,28 @@ end
 -- Extract Item Quality
 -----------------------------------------------------------------------------
 
+-- The game forgets an item's data now and then and has it back a moment later (2026-12-01, user video: the white
+-- border of an equipped bag's tooltip went off and on every few refills). The quality seen last stays.
+local qualitySeen = {}
 function EntryIdentifierAppender.extractItemQuality(link)
     link = nosecret(link)
     if not link then return nil, nil end
     local _, _, quality, _, _, _, _, _, _, tex = GetItemInfo(link)
+    quality = nosecret(quality)
+    local itemID = tonumber(tostring(link):match("item:(%d+)")) or tonumber(link)
     if not tex then
         tex = select(5, GetItemInfoInstant(link))
     end
+    if not quality and itemID and C_Item and C_Item.GetItemQualityByID then
+        local ok, q = pcall(C_Item.GetItemQualityByID, itemID)
+        if ok then quality = tonumber(nosecret(q)) end
+    end
     if not quality then
-        local hex = link:match("|c([%x]+)|H")
+        -- (links name their color by the quality: |cnIQ1:|Hitem:...)
+        quality = tonumber((tostring(link):match("|cnIQ(%d+):")))
+    end
+    if not quality then
+        local hex = tostring(link):match("|c([%x]+)|H")
         if hex and #hex >= 8 then
             local rgb = hex:sub(3):lower()
             for priorityQueue = 0, 8 do
@@ -68,6 +81,9 @@ function EntryIdentifierAppender.extractItemQuality(link)
                 end
             end
         end
+    end
+    if itemID then
+        if quality then qualitySeen[itemID] = quality else quality = qualitySeen[itemID] end
     end
     return quality, tex
 end
