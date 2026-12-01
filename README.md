@@ -72,7 +72,7 @@ WoW Forever (`Interface: 16001`) · `/ezt`
 | ② | 툴팁 크기 50~200% · 배경 투명도 10~100% | 100% · 92% |
 | ② | 툴팁 상단 광택 효과 · 서서히 사라지기 | 켬 · 끔 |
 | ② | 드롭다운 · 부가 메뉴 스킨 적용 (/reload 필요) · 캐릭터별 설정 따로 저장 | 켬 · 끔 |
-| ③ | 위치: 마우스 따라가기 / 게임 기본 위치 / 고정 위치 (마우스 따라가기는 다른 EzWoW 애드온의 버튼·가방 칸·지도 표시 툴팁에도 적용) | 마우스 따라가기 |
+| ③ | 위치: 마우스 따라가기 / 게임 기본 위치 / 고정 위치 (기본 가방줄에도 적용됩니다. 마우스 따라가기는 다른 EzWoW 애드온의 버튼·가방 칸·지도 표시 툴팁에도 적용됩니다.) | 마우스 따라가기 |
 | ③ | 마우스 따라가기 방향: 상단 왼쪽 · 중앙 · 오른쪽 / 하단 왼쪽 · 중앙 · 오른쪽 | 상단 오른쪽 |
 | ③ | 고정 위치 조절 (`/ezt static`): 상자를 끌어 위치를 정하고 모서리 점으로 기준점을 바꿉니다. | - |
 | ③ | 전투 중 툴팁 숨기기 · 전투 중 기본 위치로 전환 · 유닛 프레임 위에서 기본 위치 사용 | 끔 · 켬 · 끔 |
@@ -93,6 +93,8 @@ WoW Forever (`Interface: 16001`) · `/ezt`
 | ⑤ | Shift 없이 착용 장비 비교 툴팁 표시 (게임의 “항상 아이템 비교” 설정을 켭니다) | 끔 |
 | ⑤ | 창 밖으로 나가면 툴팁 닫기 (마우스를 빠르게 게임 창 밖으로 옮겨도 툴팁이 남지 않게. 게임패드를 쓸 때는 동작 안 함) | 켬 |
 | ⑥ | 기본값 복원 · 후원하기 | - |
+
+마우스 따라가기를 사용할 때는 툴팁이 화면 안에 들어오도록 가장자리에서 방향이 바뀔 수 있습니다.
 
 ### 명령어 (`/ezt`, `/et`, `/eztooltip`, `/ezwowtooltip`, `/툴팁`)
 
@@ -189,7 +191,7 @@ So that nothing shows twice, these addons take over the matching feature when th
 | ② | Scale 50–200% · Opacity 10–100% | 100% · 92% |
 | ② | Top glossy highlight · Fade out smoothly | On · Off |
 | ② | Skin dropdown & extra menus (needs /reload) · Save settings per character | On · Off |
-| ③ | Anchor: Follow Cursor / Game Default / Static Point (Follow Cursor also applies to the other EzWoW addons' buttons, bag slots and map marks) | Follow Cursor |
+| ③ | Anchor: Follow Cursor / Game Default / Static Point (also applies to the default bag bar. Follow Cursor also applies to other EzWoW addons' buttons, bag slots and map marks.) | Follow Cursor |
 | ③ | Cursor direction: Top Left · Center · Right / Bottom Left · Center · Right | Top Right |
 | ③ | Adjust Static Position (`/ezt static`): drag the box to place it and click a corner to set the growth anchor. | - |
 | ③ | Hide in combat · Default pos in combat · Use default position on unit frames | Off · On · Off |
@@ -210,6 +212,8 @@ So that nothing shows twice, these addons take over the matching feature when th
 | ⑤ | Compare with equipped gear without Shift (turns on the game's “always compare items” setting) | Off |
 | ⑤ | Close when the mouse leaves the game (no tooltip left behind when the mouse moves quickly out of the game window; not used with a gamepad) | On |
 | ⑥ | Reset Defaults · Support | - |
+
+Near the edge of the screen, a cursor-following tooltip can change direction to stay visible.
 
 ### Slash commands (`/ezt`, `/et`, `/eztooltip`, `/ezwowtooltip`, `/툴팁`)
 

@@ -47,6 +47,71 @@ end
 local queryItemCountAPI = addon.QueryItemCountSafe
 local resolveZoneCollectionSummary = addon.GetZoneCollectionSummary
 
+-- The native bag bar uses SetInventoryItem for the equipped bags. Request each
+-- item once when it becomes equipped so its first tooltip can use the real data.
+do
+    local equippedBags = {}
+
+    local function requestEquippedBags()
+        if not GetInventoryItemID then return end
+        local request = C_Item and C_Item.RequestLoadItemDataByID or compat.GetItemInfo
+        if not request then return end
+        local toInventory = C_Container and C_Container.ContainerIDToInventoryID or ContainerIDToInventoryID
+        local normalBags = NUM_BAG_SLOTS or 4
+        local bagCount = NUM_TOTAL_EQUIPPED_BAG_SLOTS or normalBags + (NUM_REAGENTBAG_SLOTS or 0)
+        local current = {}
+        for bag = 1, bagCount do
+            local slot = toInventory and nosecret(toInventory(bag))
+            if not slot and bag <= normalBags and GetInventorySlotInfo then
+                slot = nosecret(GetInventorySlotInfo("Bag" .. (bag - 1) .. "Slot"))
+            end
+            local itemID = slot and nosecret(GetInventoryItemID("player", slot))
+            if itemID and itemID > 0 and not current[itemID] then
+                current[itemID] = equippedBags[itemID] or pcall(request, itemID)
+            end
+        end
+        equippedBags = current
+    end
+
+    EventDispatcher:attachEvent("PLAYER_LOGIN,PLAYER_ENTERING_WORLD,PLAYER_EQUIPMENT_CHANGED,BAG_UPDATE_DELAYED",
+        requestEquippedBags)
+end
+
+-- Keep asynchronous rows consistent across refills of the main and comparison
+-- tooltips. A new mouseover gets a new snapshot, even on the same item.
+local utilityBarHover
+local utilityBarHoverNumber = 0
+
+function addon.BeginUtilityBarItemHover(owner)
+    utilityBarHover = nil
+    if not owner then return end
+    utilityBarHoverNumber = utilityBarHoverNumber + 1
+    utilityBarHover = { owner = owner, serial = utilityBarHoverNumber, items = {}, zones = {} }
+end
+
+local function currentUtilityBarHover(tip)
+    local hover = utilityBarHover
+    if hover and (tip == GameTooltip or tip == _G.ShoppingTooltip1 or tip == _G.ShoppingTooltip2)
+        and nosecret(GameTooltip:GetOwner()) == hover.owner then
+        return hover
+    end
+end
+
+local function utilityBarHoverItem(hover, tip, itemID)
+    if not hover or not itemID then return nil end
+    local items = hover.items[tip]
+    if not items then
+        items = {}
+        hover.items[tip] = items
+    end
+    local item = items[itemID]
+    if not item then
+        item = {}
+        items[itemID] = item
+    end
+    return item
+end
+
 local lineTag = compat.LineTag
 local ITEM_TAGS = {
     BAG_COUNT  = lineTag("000107"),
@@ -130,6 +195,29 @@ function ItemQuestEnricher.bestGearCoversSource(tip, itemID)
     local ok, covers, coversCraft = pcall(bgf.CoversItemSource, bgf, tip, itemID)
     if not ok then return false, false end
     return covers and true or false, (covers and coversCraft) and true or false
+end
+
+local function itemGearCoversSource(tip, itemID, hoverItem)
+    if hoverItem and hoverItem.coversSource ~= nil then
+        return hoverItem.coversSource, hoverItem.coversCraft
+    end
+    local covers, coversCraft = ItemQuestEnricher.bestGearCoversSource(tip, itemID)
+    if hoverItem then hoverItem.coversSource, hoverItem.coversCraft = covers, coversCraft end
+    return covers, coversCraft
+end
+
+local NO_GEAR_LINES = {}
+
+local function itemGearLines(tip, itemID, hoverItem)
+    if hoverItem and hoverItem.gearLines then return hoverItem.gearLines end
+    local lines = NO_GEAR_LINES
+    local bgf = _G.EzWoW_BestGearFinder
+    if type(bgf) == "table" and type(bgf.ItemTooltipLines) == "function" then
+        local ok, result = pcall(bgf.ItemTooltipLines, bgf, tip, itemID)
+        if ok and type(result) == "table" then lines = result end
+    end
+    if hoverItem then hoverItem.gearLines = lines end
+    return lines
 end
 
 -- EzWoW-ProfessionRecipes adds "used in N recipes" (option "recipes that use an item") and the
@@ -244,6 +332,7 @@ end
 
 function ItemQuestEnricher.inspectExistingItemTooltipState(tip)
     local containsBagCount, containsSellPrice, containsUsedIn, containsItemLevel = false, false, false, false
+    local shownItemLevel
     if tip.shownMoneyFrames and tip.shownMoneyFrames > 0 then
         containsSellPrice = true
     end
@@ -253,11 +342,18 @@ function ItemQuestEnricher.inspectExistingItemTooltipState(tip)
             local left = _G[tipName .. "TextLeft" .. index]
             local right = _G[tipName .. "TextRight" .. index]
             local lText = left and nosecret(left:GetText())
-            local rText = right and nosecret(right:GetText())
+            local rText = right and right:IsShown() and nosecret(right:GetText())
             if type(lText) == "string" and lText ~= "" then
-                local plainL = cleanColors(lText)
-                if hasForeignIlvlLabel(plainL) then
-                    containsItemLevel = true
+                if index > 1 and left:IsShown() and not containsItemLevel then
+                    local plain = cleanColors(lText)
+                    if lText:find(ITEM_TAGS.ITEM_ILVL, 1, true) == 1 then
+                        containsItemLevel = true
+                    elseif hasForeignIlvlLabel(plain) == 1 then
+                        -- The equipped item's comparison line is a different stat.
+                        containsItemLevel = true
+                        shownItemLevel = tonumber(plain:match("(%d+%.?%d*)%s*$"))
+                            or (type(rText) == "string" and tonumber(cleanColors(rText)))
+                    end
                 end
                 if lText:find("상점가", 1, true) or lText:find("판매 가격", 1, true) or lText:find("Sell Price", 1, true) then
                     containsSellPrice = true
@@ -276,19 +372,23 @@ function ItemQuestEnricher.inspectExistingItemTooltipState(tip)
             end
         end
     end
-    return containsBagCount, containsSellPrice, containsUsedIn, containsItemLevel
+    return containsBagCount, containsSellPrice, containsUsedIn, containsItemLevel, shownItemLevel
 end
 
-function ItemQuestEnricher.extractItemTooltipLevel(itemID, link)
+function ItemQuestEnricher.extractItemTooltipLevel(itemID, link, previousLevel)
     local targetKey = link or itemID
     if not targetKey then return nil end
     local ilvl, equipLoc, classID
     if C_Item and C_Item.GetDetailedItemLevelInfo then
         local isCallOk, entryValue = pcall(C_Item.GetDetailedItemLevelInfo, targetKey)
-        if isCallOk and entryValue then ilvl = tonumber(nosecret(entryValue)) end
+        if isCallOk then ilvl = tonumber(nosecret(entryValue)) end
     elseif GetDetailedItemLevelInfo then
         local isCallOk, entryValue = pcall(GetDetailedItemLevelInfo, targetKey)
-        if isCallOk and entryValue then ilvl = tonumber(nosecret(entryValue)) end
+        if isCallOk then ilvl = tonumber(nosecret(entryValue)) end
+    end
+    if not ilvl or ilvl <= 0 then
+        if previousLevel then return previousLevel, false end
+        ilvl = nil
     end
     if compat.GetItemInfo then
         local isCallOk, _, _, _, baseIlvl, _, _, _, eqLoc, _, _, clsID = pcall(compat.GetItemInfo, targetKey)
@@ -309,8 +409,47 @@ function ItemQuestEnricher.extractItemTooltipLevel(itemID, link)
     local hasEquippable = (type(equipLoc) == "string" and equipLoc ~= "" and equipLoc ~= "INVTYPE_NON_EQUIP")
         or (classID == 2 or classID == 4)
     if hasEquippable or ilvl > 1 then
-        return math.floor(ilvl + 0.5)
+        return math.floor(ilvl + 0.5), true
     end
+    return nil
+end
+
+-- The same item can lose its level while the game refills the tooltip. Keep the last known
+-- number briefly, keyed by the full link so variants of the same item stay separate.
+local recentItemLevels = compat.weakTable()
+local ITEM_LEVEL_KEEP_FOR = 3
+
+function ItemQuestEnricher.resolveItemTooltipLevel(tip, itemID, link, hasLevelRow, shownLevel)
+    local now = GetTime()
+    local owner
+    if tip.GetOwner then
+        local ok, value = pcall(tip.GetOwner, tip)
+        if ok then owner = nosecret(value) end
+    end
+    local previous = recentItemLevels[tip]
+    if previous and (previous.owner ~= owner or now - previous.at > ITEM_LEVEL_KEEP_FOR) then
+        recentItemLevels[tip] = nil
+        previous = nil
+    end
+    if previous and previous.link ~= link then
+        -- A refill can lose the full link before its item data comes back. Do not
+        -- replace a variant's level with the base item level in the same slot.
+        if owner and itemID and previous.itemID == itemID and link == "item:" .. itemID then
+            if not hasLevelRow then return previous.level end
+            return nil
+        end
+        recentItemLevels[tip] = nil
+        previous = nil
+    end
+
+    local level, fresh = shownLevel, true
+    if not hasLevelRow then
+        level, fresh = ItemQuestEnricher.extractItemTooltipLevel(itemID, link, previous and previous.level)
+    end
+    if level and level > 0 and fresh then
+        recentItemLevels[tip] = { owner = owner, itemID = itemID, link = link, level = math.floor(level + 0.5), at = now }
+    end
+    if not hasLevelRow then return level end
     return nil
 end
 
@@ -325,29 +464,34 @@ EventDispatcher:attachTrigger("tooltip:item", function(self, tip, link)
         local isCallOk, entityID = pcall(compat.GetItemInfoInstant, link)
         if isCallOk and entityID then itemID = tonumber(nosecret(entityID)) end
     end
+    local hover = currentUtilityBarHover(tip)
+    local hoverItem = utilityBarHoverItem(hover, tip, itemID)
 
     appendDualNameToTitle(tip, "item", itemID)
     local linesBefore = tip:NumLines() or 0
     local hasShift = IsShiftKeyDown()
+    local containsBagCount, containsSellPrice, containsUsedIn, hasLevelRow, shownLevel =
+        ItemQuestEnricher.inspectExistingItemTooltipState(tip)
+    local itemLevel
+    if not iCfg or iCfg.showItemDetails ~= false then
+        itemLevel = ItemQuestEnricher.resolveItemTooltipLevel(tip, itemID, link, hasLevelRow, shownLevel)
+    end
     -- The same thing filled again (bag slots and bar buttons fill their tooltip every 0.2 s while the
     -- mouse rests on them) gets the lines of its last fill for a moment instead of all of them worked
-    -- out again (Core/Base.lua FillLines). Key: the item, Shift and the stack under the mouse.
+    -- out again (Core/Base.lua FillLines). Include the level this fill must add: the game
+    -- can supply or remove its own level row without changing the number of native lines.
     local fillKey = link .. "|" .. (hasShift and "1" or "0") .. "|"
         .. tostring(ItemQuestEnricher.resolveHoveredSlotStackCount(nil) or 1)
+        .. "|" .. tostring(itemLevel or 0)
+    if hover then fillKey = fillKey .. "|utility:" .. hover.serial end
     local fillLines = addon.FillLines or function(_, _, compute) compute() end
     fillLines(tip, fillKey, function()
         local final = true   -- false: a row still loading, worked out again next time
-        local containsBagCount, containsSellPrice, containsUsedIn, containsItemLevel = ItemQuestEnricher.inspectExistingItemTooltipState(tip)
         local statusText
         local ownedBagCount = 0
 
-        if not containsItemLevel and (not iCfg or iCfg.showItemDetails ~= false) then
-            if not addon:FindLine(tip, "^" .. ITEM_TAGS.ITEM_ILVL) then
-                local itemIlvl = ItemQuestEnricher.extractItemTooltipLevel(itemID, link)
-                if itemIlvl then
-                    tip:AddLine(format("%s|cffA7B9C5%s:|r |cffFFD100%d|r", ITEM_TAGS.ITEM_ILVL, resolveExtraLocaleText("ilvl"), itemIlvl))
-                end
-            end
+        if itemLevel then
+            tip:AddLine(format("%s|cffA7B9C5%s:|r |cffFFD100%d|r", ITEM_TAGS.ITEM_ILVL, resolveExtraLocaleText("ilvl"), itemLevel))
         end
 
         if itemID and (not iCfg or iCfg.showCollectionStatus ~= false) then
@@ -370,8 +514,7 @@ EventDispatcher:attachTrigger("tooltip:item", function(self, tip, link)
             if type(share) == "table" and type(share.ItemSourceLines) == "function" then
                 local okLines, lines = pcall(share.ItemSourceLines, itemID)
                 -- EzWoW-BestGearFinder lists where this gear comes from: no second list
-                local okBgf, bgfSources = pcall(ItemQuestEnricher.bestGearCoversSource, tip, itemID)
-                bgfSources = okBgf and bgfSources
+                local bgfSources = itemGearCoversSource(tip, itemID, hoverItem)
                 for index, row in ipairs(okLines and type(lines) == "table" and lines or {}) do
                     if bgfSources then row = nil end
                     if type(row) == "table" and type(row[1]) == "string" and type(row[2]) == "string" then
@@ -390,15 +533,10 @@ EventDispatcher:attachTrigger("tooltip:item", function(self, tip, link)
         -- EzWoW-BestGearFinder: best-in-slot marks, and where gear comes from when
         -- this addon knows no source for it
         if itemID and not addon:FindLine(tip, "^" .. ITEM_TAGS.GEAR_INFO) then
-            local bgf = _G.EzWoW_BestGearFinder
-            if type(bgf) == "table" and type(bgf.ItemTooltipLines) == "function" then
-                local okGear, gearLines = pcall(bgf.ItemTooltipLines, bgf, tip, itemID)
-                for _, row in ipairs(okGear and type(gearLines) == "table" and gearLines or {}) do
-                    if type(row) == "table" and type(row[1]) == "string" then
-                        -- (no wrap: on this client a wrapped tooltip line can end up cut with "...";
-                        -- the rows already come split into short lines)
-                        tip:AddLine(ITEM_TAGS.GEAR_INFO .. row[1], tonumber(row[2]) or 1, tonumber(row[3]) or 1, tonumber(row[4]) or 1)
-                    end
+            for _, row in ipairs(itemGearLines(tip, itemID, hoverItem)) do
+                if type(row) == "table" and type(row[1]) == "string" then
+                    -- Keep the original no-wrap setting for these already split lines.
+                    tip:AddLine(ITEM_TAGS.GEAR_INFO .. row[1], tonumber(row[2]) or 1, tonumber(row[3]) or 1, tonumber(row[4]) or 1)
                 end
             end
         end
@@ -406,7 +544,7 @@ EventDispatcher:attachTrigger("tooltip:item", function(self, tip, link)
         if itemID and (not iCfg or iCfg.showSourceInfo ~= false) then
             if not addon:FindLine(tip, "^" .. ITEM_TAGS.SOURCE1) then
                 local sources, recipeSrcLine, reagLine, primaryLocKey = composeItemSources(itemID, link)
-                local bgfSources, bgfCraft = ItemQuestEnricher.bestGearCoversSource(tip, itemID)
+                local bgfSources, bgfCraft = itemGearCoversSource(tip, itemID, hoverItem)
                 if bgfSources then sources = {} end
                 if bgfCraft then recipeSrcLine, reagLine = nil, nil end
                 if sources[1] then
@@ -446,11 +584,18 @@ EventDispatcher:attachTrigger("tooltip:item", function(self, tip, link)
             
                 -- the dungeon's collection line (Shift only opens the "+N more" lists)
                 if primaryLocKey and primaryLocKey < 0 and not addon:FindLine(tip, "^" .. ITEM_TAGS.ZONE_COL) then
-                    local zSummary, _, zPending = resolveZoneCollectionSummary(primaryLocKey)
+                    local zSummary, _, zPending
+                    if hover and hover.zones[primaryLocKey] ~= nil then
+                        zSummary = hover.zones[primaryLocKey]
+                    else
+                        zSummary, _, zPending = resolveZoneCollectionSummary(primaryLocKey)
+                        -- Remember an unavailable result too, until the next mouseover.
+                        if hover then hover.zones[primaryLocKey] = zSummary or false end
+                    end
                     local zLabel = (primaryLocKey < 0) and resolveExtraLocaleText("instCollect") or resolveExtraLocaleText("zoneCollect")
                     if zSummary then
                         tip:AddLine(format("%s|cffA7B9C5%s:|r %s", ITEM_TAGS.ZONE_COL, zLabel, zSummary))
-                    elseif zPending and addon.ZoneLoadingLine then
+                    elseif not hover and zPending and addon.ZoneLoadingLine then
                         -- counted a moment later: the row is kept for it (and these lines are worked out again)
                         final = false
                         tip:AddLine(addon.ZoneLoadingLine(tip, primaryLocKey, zLabel))
