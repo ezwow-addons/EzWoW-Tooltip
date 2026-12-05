@@ -50,30 +50,6 @@ function PlatformBridge.anysecret(...)
     return false
 end
 
--- True when an inspect request for this unit is safe to send: not in combat,
--- no inspect window of the player's own open (a request would replace its
--- data), and the unit can be inspected (checked without secret values).
-function PlatformBridge.CanRequestInspect(unitToken)
-    if not unitToken or type(_G.NotifyInspect) ~= "function" or type(_G.CanInspect) ~= "function" then
-        return false
-    end
-    if _G.InCombatLockdown and _G.InCombatLockdown() then return false end
-    local inspectFrame = _G.InspectFrame
-    if inspectFrame and inspectFrame.IsShown and inspectFrame:IsShown() then return false end
-    local spellsFrame = _G.PlayerSpellsFrame
-    if spellsFrame and type(spellsFrame.IsInspecting) == "function" then
-        local okInspecting, inspecting = pcall(spellsFrame.IsInspecting, spellsFrame)
-        if okInspecting and PlatformBridge.nosecret(inspecting) then return false end
-    end
-    local okCan, canInspect = pcall(_G.CanInspect, unitToken)
-    if not okCan or not PlatformBridge.nosecret(canInspect) then return false end
-    if type(_G.UnitIsConnected) == "function" then
-        local okConn, connected = pcall(_G.UnitIsConnected, unitToken)
-        if okConn and PlatformBridge.nosecret(connected) == false then return false end
-    end
-    return true
-end
-
 function PlatformBridge.GetMouseFocus()
     if type(_G.GetMouseFocus) == "function" then
         return _G.GetMouseFocus()
@@ -188,29 +164,6 @@ function PlatformBridge.AurasRestricted()
     return restricted
 end
 
--- Aura lookup by index: C_UnitAuras first, legacy UnitAura as fallback.
--- Returns spellId, icon (secret values are dropped).
-function PlatformBridge.GetUnitAuraSpellAndIcon(unitToken, auraIndex, auraFilter)
-    if unitToken == nil or auraIndex == nil then return nil end
-    if PlatformBridge.AurasRestricted() then return nil end
-    local auraAPI = _G.C_UnitAuras
-    if auraAPI and type(auraAPI.GetAuraDataByIndex) == "function" then
-        local isCallOk, auraData = pcall(auraAPI.GetAuraDataByIndex, unitToken, auraIndex, auraFilter)
-        if isCallOk and type(auraData) == "table" then
-            return PlatformBridge.nosecret(auraData.spellId), PlatformBridge.nosecret(auraData.icon)
-        end
-        return nil
-    end
-    if type(_G.UnitAura) == "function" then
-        -- name, icon, count, dispelType, duration, expirationTime, source, isStealable, nameplateShowPersonal, spellId
-        local isCallOk, _, auraIcon, _, _, _, _, _, _, _, auraSpellId = pcall(_G.UnitAura, unitToken, auraIndex, auraFilter)
-        if isCallOk then
-            return PlatformBridge.nosecret(auraSpellId), PlatformBridge.nosecret(auraIcon)
-        end
-    end
-    return nil
-end
-
 -- Tooltip accessors. Not every tooltip has :GetItem/:GetSpell/:GetUnit any more
 -- (comparison / shopping tooltips, addon tooltips), so fall back to TooltipUtil
 -- and to the TooltipDataProcessor `data` table.
@@ -245,11 +198,44 @@ local function resolveTooltipData(tipFrame, tooltipData, dataTypeKey)
     return infoTbl
 end
 
+-- the item a link names (nil when it names none)
+local function linkItemID(itemLink, itemID)
+    local fromLink = type(itemLink) == "string" and tonumber(itemLink:match("item:(%d+)"))
+    return fromLink or tonumber(PlatformBridge.nosecret(itemID))
+end
+
+-- The item the tooltip was asked to show, by link or item number. A recipe's tooltip data names the item the recipe
+-- makes (2026-12-02, user: the link of 도면: 철 가마 showed 철 가마's auction price, English name and ID; with the
+-- data's item put first the bags' price row of the recipe did the same).
+local ASKED_ITEM = { GetHyperlink = "link", GetItemByID = "id", GetItemKey = "id" }
+local function askedItem(tipFrame, tooltipData)
+    if type(tipFrame) ~= "table" or type(tipFrame.GetPrimaryTooltipInfo) ~= "function" then return nil end
+    local isCallOk, info = pcall(tipFrame.GetPrimaryTooltipInfo, tipFrame)
+    if not isCallOk or type(info) ~= "table" then return nil end
+    -- (data added after the tooltip's own: not what was asked for)
+    if type(tooltipData) == "table" and info.tooltipData ~= tooltipData then return nil end
+    local kind = ASKED_ITEM[PlatformBridge.nosecret(info.getterName) or ""]
+    local args = info.getterArgs
+    if not kind or type(args) ~= "table" then return nil end
+    local first = PlatformBridge.nosecret(args[1])
+    local itemID
+    if kind == "link" then
+        itemID = type(first) == "string" and tonumber(first:match("item:(%d+)"))
+        if itemID and itemID > 0 then return first, itemID end
+        return nil
+    end
+    itemID = tonumber(first)
+    if itemID and itemID > 0 then return "item:" .. itemID, itemID end
+    return nil
+end
+
 function PlatformBridge.GetTooltipItem(tipFrame, tooltipData)
+    local askedLink, askedID = askedItem(tipFrame, tooltipData)
     local isCallOk, itemName, itemLink, itemID = callTooltipMethod(tipFrame, "GetItem")
-    if isCallOk and PlatformBridge.nosecret(itemLink) then
+    if isCallOk and PlatformBridge.nosecret(itemLink) and (not askedID or linkItemID(itemLink, itemID) == askedID) then
         return itemName, itemLink, itemID
     end
+    if askedLink then return nil, askedLink, askedID end
     isCallOk, itemName, itemLink, itemID = callTooltipUtil("GetDisplayedItem", tipFrame)
     if isCallOk and PlatformBridge.nosecret(itemLink) then
         return itemName, itemLink, itemID
@@ -374,6 +360,12 @@ function PlatformBridge.GetQuestLevel(questID)
 end
 
 function PlatformBridge.AddTooltipPostCall(dataTypeKey, legacyScriptName, handleSlashCommandInput)
+    -- one post-call per data type (Core/Tip.lua): it checks the lines setting, the tooltip and its primary
+    -- data once, then runs the handlers in the order they were added
+    local tip = ns.Tip
+    if tip and type(tip.AddLegacy) == "function" and tip.AddLegacy(dataTypeKey, handleSlashCommandInput) then
+        return true
+    end
     -- (nothing is added while every EzWoW tooltip line is turned off)
     local handler = handleSlashCommandInput
     handleSlashCommandInput = function(...)

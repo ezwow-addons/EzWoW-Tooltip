@@ -17,6 +17,8 @@ local HOVER_LINK_TYPES = {
     mount = true, keystone = true, transmogappearance = true, transmogillusion = true,
 }
 
+-- This is the mouse-over of a chat link itself (the owner of the tooltip shows it, like any button's
+-- OnEnter), not a tooltip fill: the rows come from the usual post-calls of the link's data.
 local hookedFrames = {}
 local shownFrom
 
@@ -32,7 +34,7 @@ function ChatLinkHover.onEnter(chatFrame, link)
     if not HOVER_LINK_TYPES[linkType] then return end
     GameTooltip:SetOwner(chatFrame, "ANCHOR_CURSOR_RIGHT", 16, 0)
     if pcall(GameTooltip.SetHyperlink, GameTooltip, link) then
-        GameTooltip:Show()
+        GameTooltip:Show()   -- (owner action)
         shownFrom = chatFrame
     else
         GameTooltip:Hide()

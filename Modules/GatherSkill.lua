@@ -5,6 +5,10 @@
 local _, ns = ...
 local type, pairs, ipairs, tonumber, tostring, select, pcall = type, pairs, ipairs, tonumber, tostring, select, pcall
 
+-- The rows are row providers of our block (Core/Providers.lua): world objects (herb and ore nodes) and the
+-- minimap's node tooltip; skinnable creatures get theirs from the unit rows (with composeLine and
+-- skinningRequirement here). The node name table and the spawn grid are made in the background after login
+-- (Kit.Job); a row only looks them up. Nothing here shows a tooltip.
 local GatherSkill = ns.GatherSkill or {}
 ns.GatherSkill = GatherSkill
 local EventDispatcher = ns.events
@@ -12,6 +16,7 @@ local addon = EzWoW_Tooltip
 local compat = ns.compat
 local nosecret = compat.nosecret
 local format = string.format
+local Kit = ns.Kit
 
 local HERBALISM, MINING, SKINNING = 182, 186, 393
 
@@ -156,7 +161,8 @@ end
 -- Exact name first; then, for ore variants ("Ooze Covered Silver Vein"), the
 -- longest run of trailing words that is a known vein name.
 function GatherSkill.lookupNode(nodeName)
-    if not nodeByName then GatherSkill.buildNodeTable() end
+    -- (the table is made in the background after login: nothing until then)
+    if not nodeByName then return nil end
     local memoHit = lookupMemo[nodeName]
     if memoHit ~= nil then return memoHit or nil end
     local nodeInfo = nodeByName[nodeName]
@@ -181,10 +187,13 @@ end
 -- Player skill
 -----------------------------------------------------------------------------
 local skillCache, skillCacheTime = nil, 0
-local SKILL_CACHE_SECONDS = 10
+-- (the skill events below start it over; read again outside a tooltip, so a tooltip row never pays for the
+-- read: 2026-12-03 dev check, the skinning row went over its 2 ms budget)
+local SKILL_CACHE_SECONDS = 300
 
 function GatherSkill.forgetSkills()
     skillCache = nil
+    if Kit and Kit.Defer then Kit.Defer("EzWoW-Tooltip:skills", function() GatherSkill.currentSkills() end) end
 end
 
 function GatherSkill.readSkills()
@@ -204,21 +213,27 @@ function GatherSkill.readSkills()
             end
         end
     end
-    -- Older skill list: matched by the skill's name.
+    -- Older skill list: matched by the skill's name (the list read once for all three)
     if type(_G.GetNumSkillLines) == "function" and type(_G.GetSkillLineInfo) == "function" then
-        local okCount, lineCount = pcall(_G.GetNumSkillLines)
-        lineCount = okCount and nosecret(lineCount) or 0
+        local wanted, left = {}, 0
         for skillLine in pairs(SKILL_SPELL) do
             if not foundSkills[skillLine] then
-                local wantedName = GatherSkill.skillName(skillLine)
-                for lineIndex = 1, lineCount do
-                    local isCallOk, lineName, isHeader, _, lineRank = pcall(_G.GetSkillLineInfo, lineIndex)
-                    lineName, lineRank = nosecret(lineName), nosecret(lineRank)
-                    if isCallOk and not isHeader and lineName == wantedName and type(lineRank) == "number" then
-                        foundSkills[skillLine] = { rank = lineRank, name = lineName }
-                        break
-                    end
-                end
+                wanted[GatherSkill.skillName(skillLine)] = skillLine
+                left = left + 1
+            end
+        end
+        local okCount, lineCount = pcall(_G.GetNumSkillLines)
+        lineCount = okCount and nosecret(lineCount) or 0
+        if type(lineCount) ~= "number" then lineCount = 0 end
+        for lineIndex = 1, lineCount do
+            if left <= 0 then break end
+            local isCallOk, lineName, isHeader, _, lineRank = pcall(_G.GetSkillLineInfo, lineIndex)
+            lineName, lineRank = nosecret(lineName), nosecret(lineRank)
+            local skillLine = isCallOk and not isHeader and lineName and wanted[lineName]
+            if skillLine and type(lineRank) == "number" then
+                foundSkills[skillLine] = { rank = lineRank, name = lineName }
+                wanted[lineName] = nil
+                left = left - 1
             end
         end
     end
@@ -353,11 +368,9 @@ local function addSpawns(grid, spawnList, key)
     return added
 end
 
--- the grid of every node spot (a job of the shared library's runner: a few
--- milliseconds per frame)
-local function pause(weight)
-    local share = _G.EzWoW_Share
-    if type(share) == "table" and type(share.Pause) == "function" then share.Pause(weight) end
+-- the grid of every node spot (a background job: a few milliseconds per frame)
+local function pause()
+    if Kit and Kit.Pause then Kit.Pause() end
 end
 
 local spawnGridBusy = false
@@ -473,10 +486,11 @@ local function makeSpawnGrid()
     hasData = GatherSkill.addSharedSpawns(grid) or hasData
     if not hasData then
         -- herb nodes by the herb they give, from the shared data addon
+        -- (only when another addon loaded that module: a 4 MB module is never loaded from here)
         local sharedData = _G.EzWoW_Data
         local itemSpawns
-        if type(sharedData) == "table" and type(sharedData.GetTable) == "function" then
-            local isCallOk, spawnTable = pcall(sharedData.GetTable, "Spawns", "item")
+        if type(sharedData) == "table" and type(sharedData.Peek) == "function" then
+            local isCallOk, spawnTable = pcall(sharedData.Peek, "Spawns", "item")
             itemSpawns = isCallOk and spawnTable or nil
         end
         if type(itemSpawns) == "table" then
@@ -493,25 +507,23 @@ local function makeSpawnGrid()
     end
 end
 
--- Built once on first use, in the background (never all at once inside a
--- tooltip: the game stops a script that runs too long; tooltips go without
--- it until it is ready). Tried again at most every 30 seconds while no data
--- could be read (the shared data module only loads out of combat).
+-- Made in the background (Kit.Job), never inside a tooltip: the game stops a script that runs too long.
+-- Tooltips go without it until it is ready. Tried again at most every 30 seconds while no data could be
+-- read; a change in the records makes it again (the old grid is used meanwhile).
 function GatherSkill.buildSpawnGrid()
     if spawnGrid and spawnGridBuiltRevision == spawnGridRevision then return true end
     if spawnGridBusy then return spawnGrid ~= nil end
     local nowTime = (type(_G.GetTime) == "function" and _G.GetTime()) or 0
     if nowTime - spawnGridTriedAt < 30 then return spawnGrid ~= nil end
     spawnGridTriedAt = nowTime
-    local share = _G.EzWoW_Share
-    if type(share) == "table" and type(share.Background) == "function" then
+    if Kit and Kit.Job then
         spawnGridBusy = true
-        local taken = share.Background("EzWoW-Tooltip:gatherGrid", makeSpawnGrid, function()
-            spawnGridBusy = false
-        end, not spawnGrid and 3 or nil)
-        if taken == nil then spawnGridBusy = false end
-    else
-        pcall(makeSpawnGrid)
+        local queued = Kit.Job("EzWoW-Tooltip:gatherGrid", makeSpawnGrid, { budget = 3, combatBudget = 1,
+            done = function()
+                spawnGridBusy = false
+                if GatherSkill.Bump then GatherSkill.Bump() end
+            end })
+        if not queued then spawnGridBusy = false end
     end
     return spawnGrid ~= nil
 end
@@ -751,11 +763,11 @@ end
 
 -- Nodes under the cursor picked by width: a list (may be empty) when the width
 -- could be read, nil when it could not (the caller then goes by place alone).
-function GatherSkill.nodesByWidth(tipFrame)
+function GatherSkill.nodesByWidth(tipFrame, measuredWidth)
     local firstLine = addon.LineRegions(tipFrame, 1)
     if not firstLine then return nil end
-    tipFrame:Show()   -- lays the tooltip out with only the game's lines
-    local tipWidth = nosecret(tipFrame:GetWidth())
+    -- (the width the game laid the tooltip out with, its own line only: measured after its Show)
+    local tipWidth = measuredWidth or nosecret(tipFrame:GetWidth())
     if type(tipWidth) ~= "number" or tipWidth <= 0 then return nil end
     local insets = sideInsets(tipFrame, firstLine)
     -- a node above or below the player gets an arrow before its name, as
@@ -795,20 +807,22 @@ local function hasSecretText(tipFrame, tooltipData)
             if type(lineData) == "table" and isSecret(lineData.leftText) then return true end
         end
     end
-    local leftRegion = type(tipFrame.NumLines) == "function" and tipFrame:NumLines() > 0 and addon.LineRegions(tipFrame, 1)
+    if type(tipFrame) ~= "table" or type(tipFrame.NumLines) ~= "function" then return false end
+    local okNum, count = pcall(tipFrame.NumLines, tipFrame)
+    count = okNum and nosecret(count) or 0
+    local leftRegion = type(count) == "number" and count > 0 and addon.LineRegions(tipFrame, 1)
     return leftRegion and isSecret(leftRegion:GetText()) or false
 end
 
 -----------------------------------------------------------------------------
--- Tooltip hooks
+-- Rows (row providers of our block)
 -----------------------------------------------------------------------------
 function GatherSkill.isEnabled()
     local generalCfg = addon.db and addon.db.general
     return generalCfg ~= nil and generalCfg.showGatherSkill ~= false
 end
 
--- Left texts of the tooltip: from the tooltip data when present, else from
--- the tooltip's own lines.
+-- Left texts of the tooltip: from the tooltip data when present, else from the tooltip's own lines.
 function GatherSkill.collectLeftTexts(tipFrame, tooltipData)
     local textList = {}
     local dataLines = type(tooltipData) == "table" and nosecret(tooltipData.lines)
@@ -819,8 +833,10 @@ function GatherSkill.collectLeftTexts(tipFrame, tooltipData)
         end
         if #textList > 0 then return textList end
     end
-    if type(tipFrame.NumLines) ~= "function" then return textList end
-    for lineIndex = 1, tipFrame:NumLines() do
+    if type(tipFrame) ~= "table" or type(tipFrame.NumLines) ~= "function" then return textList end
+    local okNum, count = pcall(tipFrame.NumLines, tipFrame)
+    count = okNum and nosecret(count) or 0
+    for lineIndex = 1, (type(count) == "number" and count or 0) do
         local leftRegion = addon.LineRegions(tipFrame, lineIndex)
         local leftText = leftRegion and nosecret(leftRegion:GetText())
         if type(leftText) == "string" then textList[#textList + 1] = leftText end
@@ -828,97 +844,180 @@ function GatherSkill.collectLeftTexts(tipFrame, tooltipData)
     return textList
 end
 
-function GatherSkill.onObjectTooltip(tipFrame, tooltipData)
-    if not GatherSkill.isEnabled() or not addon.IsDecoratableTooltip(tipFrame) then return end
-    local leftTexts = GatherSkill.collectLeftTexts(tipFrame, tooltipData)
-    local titleText = leftTexts[1]
-    if not titleText then return end
-    local nodeInfo = GatherSkill.lookupNode(GatherSkill.cleanName(titleText))
-    if not nodeInfo then return end
-    tipFrame:AddLine(GatherSkill.composeLine(nodeInfo[1], nodeInfo[2]))
-    addon.AttributeTooltip(tipFrame)
-    tipFrame:Show()
+local GATHER_IDS = { object = "EzWoW-Tooltip:gather-object", minimap = "EzWoW-Tooltip:gather-minimap" }
+GatherSkill.PROVIDERS = GATHER_IDS
+
+-- the rows are worked out again (skills changed, the grid or the name table is ready)
+function GatherSkill.Bump()
+    local provider = addon.Provider
+    if type(provider) ~= "table" or type(provider.Bump) ~= "function" then return end
+    for _, id in pairs(GATHER_IDS) do provider.Bump(id) end
 end
 
--- The minimap tooltip lists every tracked node under the cursor, one name
--- per line (several names can share one text, split by line breaks).
-function GatherSkill.onMinimapTooltip(tipFrame, tooltipData)
-    if not GatherSkill.isEnabled() or not addon.IsDecoratableTooltip(tipFrame) then return end
-    local foundNodes, seenNames = {}, {}
-    for _, leftText in ipairs(GatherSkill.collectLeftTexts(tipFrame, tooltipData)) do
-        local splitText = leftText:gsub("|n", "\n") .. "\n"
-        for namePart in splitText:gmatch("(.-)\n") do
-            local nodeName = GatherSkill.cleanName(namePart)
-            if nodeName ~= "" and not seenNames[nodeName] then
-                seenNames[nodeName] = true
-                local nodeInfo = GatherSkill.lookupNode(nodeName)
-                if nodeInfo then foundNodes[#foundNodes + 1] = { nodeName, nodeInfo } end
+local function provide(spec)
+    spec.api = 1
+    if type(addon.RegisterProvider) == "function" then return addon.RegisterProvider(spec) end
+    -- (without the block yet: the mailbox is taken in later)
+    local box = _G.EzWoWTooltipProviders
+    if type(box) ~= "table" then
+        box = {}
+        _G.EzWoWTooltipProviders = box
+    end
+    box[#box + 1] = spec
+end
+
+-- the name table and the grid, after login in the background (first one of the providers carries it)
+function GatherSkill.prepare()
+    if not nodeByName then GatherSkill.buildNodeTable() end
+    GatherSkill.forgetLookups()
+    GatherSkill.buildSpawnGrid()
+    GatherSkill.Bump()
+end
+
+local function lineRow(text) return { text = text, r = 1, g = 0.82, b = 0 } end
+
+-- a world object (herb or ore node): what it needs
+provide({
+    id = GATHER_IDS.object, kinds = "object", slot = "gather", builtin = true,
+    enabled = function() return GatherSkill.isEnabled() end,
+    ready = function() return nodeByName ~= nil end,
+    prepare = function() GatherSkill.prepare() end,
+    rows = function(ctx)
+        local titleText = GatherSkill.collectLeftTexts(ctx.tip, ctx.data)[1]
+        if not titleText then return nil end
+        local nodeInfo = GatherSkill.lookupNode(GatherSkill.cleanName(titleText))
+        if not nodeInfo then return nil end
+        return { lineRow(GatherSkill.composeLine(nodeInfo[1], nodeInfo[2])) }
+    end,
+})
+
+-- The minimap tooltip lists every tracked node under the cursor, one name per line (several names can
+-- share one text, split by line breaks). Its text is secret on this client: the node is then the nearest
+-- one whose name fits the tooltip's width, measured right after the game laid the tooltip out with its own
+-- line alone (our block takes no room until then); by place alone when the width cannot be used.
+local measured = setmetatable({}, { __mode = "k" })     -- tooltip -> { data = the fill's data, nodes }
+local wantMeasure = setmetatable({}, { __mode = "k" })  -- tooltip -> the fill's data waiting for it
+GatherSkill.measured = measured
+
+local function nodeRows(nodes, labelEach)
+    local out = {}
+    for _, meta in ipairs(nodes) do
+        out[#out + 1] = lineRow(GatherSkill.composeLine(meta[1], meta[2], labelEach and meta[3] or nil))
+    end
+    return out[1] and out or nil
+end
+
+function GatherSkill.measure(tipFrame, data)
+    local block = ns.Block
+    local st = block and block.Get and block.Get(tipFrame)
+    -- the width is the game's line's alone only while our block takes no room on the tooltip
+    local clean = not (st and st.active)
+    local nodes
+    if clean then
+        local okW, width = pcall(tipFrame.GetWidth, tipFrame)
+        width = okW and nosecret(width) or nil
+        if type(width) == "number" and width > 0 then
+            local ok, byWidth = pcall(GatherSkill.nodesByWidth, tipFrame, width)
+            nodes = ok and byWidth or nil
+            if type(nodes) == "table" and #nodes == 0 and not namesExact() then nodes = nil end
+        end
+    end
+    if type(nodes) ~= "table" then
+        local ok, byPlace = pcall(GatherSkill.nodesUnderCursor)
+        nodes = ok and type(byPlace) == "table" and byPlace or {}
+    end
+    measured[tipFrame] = { data = data, nodes = nodes }
+    if #nodes == 0 then return end
+    -- the rows go in now, before this frame is drawn: their place in this hover is decided again
+    GatherSkill.Bump()
+    if st and st.hover and type(st.hover.slots) == "table" then st.hover.slots[GATHER_IDS.minimap] = nil end
+    if block and block.Refresh and block.FlushDirty then
+        block.Refresh(tipFrame)
+        block.FlushDirty()
+    end
+end
+
+-- right after the game laid out a minimap tooltip that waits for its width
+function GatherSkill.onShown(tipFrame)
+    local data = wantMeasure[tipFrame]
+    if not data then return end
+    wantMeasure[tipFrame] = nil
+    local okD, primary = pcall(tipFrame.GetPrimaryTooltipData, tipFrame)
+    if not okD or primary ~= data then return end
+    GatherSkill.measure(tipFrame, data)
+end
+
+if GameTooltip and type(GameTooltip.Show) == "function" then
+    hooksecurefunc(GameTooltip, "Show", function(self) GatherSkill.onShown(self) end)
+end
+
+local minimapFills = 0
+provide({
+    id = GATHER_IDS.minimap, kinds = "minimap", slot = "gather", builtin = true,
+    enabled = function() return GatherSkill.isEnabled() end,
+    ready = function() return nodeByName ~= nil end,
+    rows = function(ctx)
+        local foundNodes, seenNames = {}, {}
+        for _, leftText in ipairs(GatherSkill.collectLeftTexts(ctx.tip, ctx.data)) do
+            local splitText = leftText:gsub("|n", "\n") .. "\n"
+            for namePart in splitText:gmatch("(.-)\n") do
+                local nodeName = GatherSkill.cleanName(namePart)
+                if nodeName ~= "" and not seenNames[nodeName] then
+                    seenNames[nodeName] = true
+                    local nodeInfo = GatherSkill.lookupNode(nodeName)
+                    if nodeInfo then foundNodes[#foundNodes + 1] = { nodeInfo[1], nodeInfo[2], nodeName } end
+                end
             end
         end
-    end
-    if #foundNodes == 0 then
-        -- the text is secret: the node is the nearest one whose name fits the
-        -- tooltip's width; by place alone only when the width can't be read
-        -- (or, outside Korean and English, no name fits)
-        if not hasSecretText(tipFrame, tooltipData) then return end
-        local okWidth, nearNodes = pcall(GatherSkill.nodesByWidth, tipFrame)
-        if not okWidth or type(nearNodes) ~= "table" or (#nearNodes == 0 and not namesExact()) then
-            local isCallOk, byPlace = pcall(GatherSkill.nodesUnderCursor)
-            nearNodes = isCallOk and byPlace or nil
+        if #foundNodes > 0 then return nodeRows(foundNodes, #foundNodes > 1) end
+        if not hasSecretText(ctx.tip, ctx.data) then return nil end
+        local m = measured[ctx.tip]
+        if m and m.data == ctx.data then return nodeRows(m.nodes, true) end
+        -- (no row, no loading row: the tooltip must first be laid out with the game's line alone)
+        wantMeasure[ctx.tip] = ctx.data
+        if ns.Tip and ns.Tip.InPostCall and not ns.Tip.InPostCall(ctx.tip) then
+            -- the fill came after the tooltip was shown (the show delay): measured on the next frame
+            local tipFrame, data = ctx.tip, ctx.data
+            Kit.Defer("EzWoW-Tooltip:gather-measure", function()
+                if wantMeasure[tipFrame] == data then
+                    wantMeasure[tipFrame] = nil
+                    GatherSkill.measure(tipFrame, data)
+                end
+            end)
         end
-        if type(nearNodes) ~= "table" or #nearNodes == 0 then return end
-        for _, meta in ipairs(nearNodes) do
-            tipFrame:AddLine(GatherSkill.composeLine(meta[1], meta[2], meta[3]))
-        end
-        addon.AttributeTooltip(tipFrame)
-        tipFrame:Show()
-        return
+        return nil
+    end,
+})
+
+-- a new minimap fill is a new hover (its text cannot be read to tell the nodes apart); a world object is
+-- told apart by its name when its data has no ID
+if ns.Tip then
+    ns.Tip.ContextExtras = ns.Tip.ContextExtras or {}
+    ns.Tip.ContextExtras.minimap = function(ctx)
+        minimapFills = minimapFills + 1
+        ctx.variant = tostring(minimapFills)
     end
-    local labelEach = #foundNodes > 1
-    for _, foundEntry in ipairs(foundNodes) do
-        tipFrame:AddLine(GatherSkill.composeLine(foundEntry[2][1], foundEntry[2][2], labelEach and foundEntry[1] or nil))
+    ns.Tip.ContextExtras.object = function(ctx)
+        if ctx.subject ~= "object:" then return end
+        local title = GatherSkill.collectLeftTexts(ctx.tip, ctx.data)[1]
+        ctx.variant = title and GatherSkill.cleanName(title) or ""
     end
-    addon.AttributeTooltip(tipFrame)
-    tipFrame:Show()
 end
 
--- Dead creatures that can be skinned carry the game's "Skinnable" line.
-function GatherSkill.onUnitTooltip(tipFrame, tooltipData)
-    if not GatherSkill.isEnabled() or not addon.IsDecoratableTooltip(tipFrame) then return end
-    local skinnableText = nosecret(_G.UNIT_SKINNABLE_LEATHER)
-    if type(skinnableText) ~= "string" or skinnableText == "" then return end
-    local isSkinnable = false
-    for _, leftText in ipairs(GatherSkill.collectLeftTexts(tipFrame, tooltipData)) do
-        if GatherSkill.cleanName(leftText) == skinnableText then
-            isSkinnable = true
-            break
-        end
-    end
-    if not isSkinnable then return end
-    local _, unitToken = compat.GetTooltipUnit(tipFrame, tooltipData)
-    if not unitToken or type(_G.UnitLevel) ~= "function" then return end
-    local isCallOk, unitLevel = pcall(_G.UnitLevel, unitToken)
-    unitLevel = isCallOk and nosecret(unitLevel) or nil
-    if type(unitLevel) ~= "number" or unitLevel <= 0 then return end
-    tipFrame:AddLine(GatherSkill.composeLine(SKINNING, GatherSkill.skinningRequirement(unitLevel)))
-    addon.AttributeTooltip(tipFrame)
-    tipFrame:Show()
-    EventDispatcher:trigger("tooltip:layout", tipFrame)
-end
+-- Dead creatures that can be skinned: the unit rows draw that row (Modules/Units/Rows.lua) with
+-- GatherSkill.composeLine and GatherSkill.skinningRequirement.
 
 local share = _G.EzWoW_Share
 if type(share) == "table" and type(share.RegisterCallback) == "function" then
     share.RegisterCallback("EzWoW-Tooltip:GatherSkill", function(kinds)
         if type(kinds) == "table" and (kinds.gather or kinds.names) then
             GatherSkill.invalidateSpawnGrid()
+            GatherSkill.buildSpawnGrid()
         end
     end)
 end
 
-compat.AddTooltipPostCall("Object", nil, GatherSkill.onObjectTooltip)
-compat.AddTooltipPostCall("MinimapMouseover", nil, GatherSkill.onMinimapTooltip)
-compat.AddTooltipPostCall("Unit", nil, GatherSkill.onUnitTooltip)
-
 EventDispatcher:attachEvent("SKILL_LINES_CHANGED, CHAT_MSG_SKILL, LEARNED_SPELL_IN_TAB, PLAYER_ENTERING_WORLD", function()
     GatherSkill.forgetSkills()
+    GatherSkill.Bump()
 end)

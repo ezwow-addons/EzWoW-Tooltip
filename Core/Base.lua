@@ -131,6 +131,20 @@ function TooltipEngine.TrackTooltip(tipFrame)
         if existing == tipFrame then return end
     end
     TooltipEngine.tooltips[#TooltipEngine.tooltips + 1] = tipFrame
+    -- (a tooltip skinned later gets our rows too: Core/Tip.lua)
+    if ns.Tip and ns.Tip.Allow then ns.Tip.Allow(tipFrame, "tracked") end
+end
+
+-- A frame of ours on or near a tooltip never takes the mouse: the thing under the cursor would lose it,
+-- its tooltip would go and come back (cursor and tooltip flicker). Kept in a list for the developer check.
+TooltipEngine.attachedFrames = setmetatable({}, { __mode = "k" })
+function TooltipEngine.NoMouse(frame)
+    if type(frame) ~= "table" then return frame end
+    if frame.EnableMouse then pcall(frame.EnableMouse, frame, false) end
+    if frame.SetMouseMotionEnabled then pcall(frame.SetMouseMotionEnabled, frame, false) end
+    if frame.SetMouseClickEnabled then pcall(frame.SetMouseClickEnabled, frame, false) end
+    TooltipEngine.attachedFrames[frame] = true
+    return frame
 end
 
 local DEFAULT_TOOLTIP_NAMES = {
@@ -173,9 +187,11 @@ function TooltipEngine.OwnsOption(name)
 end
 
 -- Tooltip post-calls fire for every tooltip, including hidden scanning
--- tooltips that other addons read lines from. Only decorate the tracked UI
--- tooltips, or other tooltips while they are actually anchored on screen.
+-- tooltips that other addons read lines from. Only the game's tooltips and the
+-- EzWoW ones get rows (Core/Tip.lua); before that file is there: the tracked
+-- UI tooltips, or other tooltips while they are actually anchored on screen.
 function TooltipEngine.IsDecoratableTooltip(tipFrame)
+    if ns.Tip and ns.Tip.Allowed then return ns.Tip.Allowed(tipFrame) end
     if type(tipFrame) ~= "table" then return false end
     if tipFrame.IsForbidden and tipFrame:IsForbidden() then return false end
     for _, existing in ipairs(TooltipEngine.tooltips) do
@@ -303,51 +319,16 @@ function TooltipEngine.LineRegions(tipFrame, lineIdx)
     return _G[baseName .. "TextLeft" .. lineIdx], _G[baseName .. "TextRight" .. lineIdx]
 end
 
-function TooltipEngine:FindLine(tipFrame, searchPattern)
-    if not tipFrame or not tipFrame.NumLines then return nil end
-    for entryIndex = 2, tipFrame:NumLines() do
-        local leftRegion, rightRegion = TooltipEngine.LineRegions(tipFrame, entryIndex)
-        local rawText = leftRegion and PlatformBridge.nosecret(leftRegion:GetText())
-        if type(rawText) == "string" and rawText:find(searchPattern) then
-            return leftRegion, entryIndex, rightRegion
-        end
-    end
-    return nil
-end
-
-function TooltipEngine:HideLine(tipFrame, searchPattern)
-    local leftRegion = self:FindLine(tipFrame, searchPattern)
-    if leftRegion then
-        leftRegion:SetText(nil)
-    end
-end
-
-function TooltipEngine:HideLines(tipFrame, startRow, endRow)
-    local maxRow = math.min(endRow or tipFrame:NumLines(), tipFrame:NumLines())
-    for entryIndex = startRow, maxRow do
-        local leftRegion = TooltipEngine.LineRegions(tipFrame, entryIndex)
-        if leftRegion then
-            leftRegion:SetText(nil)
-        end
-    end
-end
-
-function TooltipEngine:GetLine(tipFrame, targetRow)
-    while tipFrame:NumLines() < targetRow do
-        tipFrame:AddLine(" ")
-    end
-    return TooltipEngine.LineRegions(tipFrame, targetRow)
-end
-
--- Attribution line: every block of lines this addon adds to a game tooltip ends
--- with one muted, right-aligned line naming the addon. Added once per tooltip
--- display and kept as the last line with content: when more of our lines arrive
--- below it later, those rows move up one place (text and color only; anchors
--- and the vertical layout stay with the client).
+-- The "EzWoW - Tooltip" name line. On a tooltip the game fills with its data (an item, a unit ...) our row
+-- block (Core/Block.lua) ends with it: another EzWoW part that put rows of its own on that fill (the shared
+-- library's rows, through _G.EzWoWTooltipAttribute) asks for it here, and the block draws it, also when it
+-- has no rows of its own. A tooltip an EzWoW window fills itself (no game data) gets it as its last row,
+-- once per display. No row is moved or read back for it.
 TooltipEngine.ATTRIBUTION_TEXT = "EzWoW - Tooltip"
 local ATTRIBUTION_R, ATTRIBUTION_G, ATTRIBUTION_B = 0.5, 0.5, 0.5
-local attributedTooltips = PlatformBridge.weakTable()     -- tooltip -> carries the line this display
-local attributionClearHooked = PlatformBridge.weakTable() -- tooltip -> OnTooltipCleared hooked
+local nameAsked = PlatformBridge.weakTable()      -- tooltip -> the name line was asked for on this fill
+local nameAdded = PlatformBridge.weakTable()      -- tooltip -> the name line row was added (own tooltips)
+local clearHooked = PlatformBridge.weakTable()
 local unpackValues = unpack or table.unpack
 
 function TooltipEngine.IsAttributionText(text)
@@ -359,31 +340,7 @@ local function attributionRegions(tipFrame, tipName, lineIdx)
     return _G[tipName .. "TextLeft" .. lineIdx], _G[tipName .. "TextRight" .. lineIdx]
 end
 
-local function isFilledText(text)
-    return type(text) == "string" and text ~= "" and text ~= " "
-end
-
--- Plain copy of one line, or nil when any part of it is secret.
-local function snapshotLine(tipFrame, tipName, lineIdx)
-    local leftRegion, rightRegion = attributionRegions(tipFrame, tipName, lineIdx)
-    if not leftRegion then return nil end
-    local leftText = leftRegion:GetText()
-    local lr, lg, lb, la = leftRegion:GetTextColor()
-    if PlatformBridge.anysecret(leftText, lr, lg, lb, la) then return nil end
-    local lineCopy = { leftText = leftText, leftColor = { lr or 1, lg or 1, lb or 1, la or 1 }, leftShown = leftRegion:IsShown() }
-    if rightRegion then
-        local rightText = rightRegion:GetText()
-        local rr, rg, rb, ra = rightRegion:GetTextColor()
-        if PlatformBridge.anysecret(rightText, rr, rg, rb, ra) then return nil end
-        lineCopy.rightText = rightText
-        lineCopy.rightColor = { rr or 1, rg or 1, rb or 1, ra or 1 }
-        lineCopy.rightShown = rightRegion:IsShown()
-    end
-    lineCopy.filled = (lineCopy.leftShown and isFilledText(leftText))
-        or (lineCopy.rightShown and isFilledText(lineCopy.rightText)) or false
-    return lineCopy
-end
-
+-- one game row written with a copy taken earlier (KeepItemLines below)
 local function writeLine(tipFrame, tipName, lineIdx, lineCopy)
     local leftRegion, rightRegion = attributionRegions(tipFrame, tipName, lineIdx)
     if not leftRegion then return end
@@ -399,171 +356,52 @@ local function writeLine(tipFrame, tipName, lineIdx, lineCopy)
     end
 end
 
-local ATTRIBUTION_LINE = {
-    leftText = " ", leftColor = { 0, 0, 0, 1 }, leftShown = true,
-    rightText = TooltipEngine.ATTRIBUTION_TEXT, rightColor = { ATTRIBUTION_R, ATTRIBUTION_G, ATTRIBUTION_B, 1 }, rightShown = true,
-}
-
--- other EzWoW addons' lines on item and unit tooltips (Libs/EzWoWShare) share
--- this one name line at the bottom
+-- other EzWoW addons' lines on item and unit tooltips (Libs/EzWoWShare) share this one name line
 _G.EzWoWTooltipAttribute = function(tipFrame)
     if TooltipEngine.AttributeTooltip then return TooltipEngine.AttributeTooltip(tipFrame) end
 end
 
--- Inside one info signal (Core/EventBus.lua: tooltip:item / spell / unit) each part that adds lines asks
--- for the name line; it is added once when the signal is done, below all of them. Added after the first
--- part, every later row had to move up one place (texts read back and written again, sizes fitted again,
--- the tooltip laid out again), on each 0.2 s refill of a bag slot or a bar button tooltip.
-local attributionBatch = PlatformBridge.weakTable()     -- tooltip -> info signals still running
-local attributionAsked = PlatformBridge.weakTable()     -- tooltip -> the name line was asked for meanwhile
-
-function TooltipEngine.BeginAttributionBatch(tipFrame)
-    if type(tipFrame) ~= "table" then return end
-    attributionBatch[tipFrame] = (attributionBatch[tipFrame] or 0) + 1
+-- the name line was asked for on this fill of the game's data (Core/Block.lua draws it)
+function TooltipEngine.NameLineAsked(tipFrame)
+    return nameAsked[tipFrame] == true
 end
 
-function TooltipEngine.EndAttributionBatch(tipFrame)
-    if type(tipFrame) ~= "table" or not attributionBatch[tipFrame] then return end
-    local depth = attributionBatch[tipFrame] - 1
-    if depth > 0 then
-        attributionBatch[tipFrame] = depth
-        return
-    end
-    attributionBatch[tipFrame] = nil
-    if not attributionAsked[tipFrame] then return end
-    attributionAsked[tipFrame] = nil
-    TooltipEngine.AttributeTooltip(tipFrame)
-    if tipFrame.IsShown and tipFrame:IsShown() and tipFrame.Show then pcall(tipFrame.Show, tipFrame) end
+local function hookClear(tipFrame)
+    if clearHooked[tipFrame] or type(tipFrame.HookScript) ~= "function" then return end
+    if tipFrame.HasScript and not tipFrame:HasScript("OnTooltipCleared") then return end
+    clearHooked[tipFrame] = true
+    tipFrame:HookScript("OnTooltipCleared", function(self) nameAsked[self], nameAdded[self] = nil, nil end)
 end
 
--- Call after adding lines to a tooltip (before its :Show()). Hidden scan tooltips are skipped.
+local function hasGameData(tipFrame)
+    local f = tipFrame.GetPrimaryTooltipData
+    if type(f) ~= "function" then return false end
+    local ok, data = pcall(f, tipFrame)
+    return ok and data ~= nil
+end
+
 function TooltipEngine.AttributeTooltip(tipFrame)
     if not TooltipEngine.IsDecoratableTooltip(tipFrame) then return end
-    if attributionBatch[tipFrame] then
-        attributionAsked[tipFrame] = true
-        return
-    end
-    if type(tipFrame.NumLines) ~= "function" or type(tipFrame.AddDoubleLine) ~= "function" then return end
-    if not attributionClearHooked[tipFrame] and tipFrame.HasScript and tipFrame:HasScript("OnTooltipCleared") then
-        attributionClearHooked[tipFrame] = true
-        tipFrame:HookScript("OnTooltipCleared", function(self) attributedTooltips[self] = nil end)
-    end
-    local okNum, numLines = pcall(tipFrame.NumLines, tipFrame)
-    numLines = okNum and tonumber(PlatformBridge.nosecret(numLines)) or nil
-    if not numLines or numLines < 1 then return end
-    local tipName = tipFrame.GetName and PlatformBridge.nosecret(tipFrame:GetName())
-    if type(tipName) ~= "string" then
-        -- lines can't be read back: rely on the mark alone
-        if attributedTooltips[tipFrame] then return end
-        tipFrame:AddDoubleLine(" ", TooltipEngine.ATTRIBUTION_TEXT, 0, 0, 0, ATTRIBUTION_R, ATTRIBUTION_G, ATTRIBUTION_B)
-        attributedTooltips[tipFrame] = true
-        return
-    end
-
-    local tagIdx
-    if attributedTooltips[tipFrame] then
-        for lineIdx = numLines, 2, -1 do
-            local _, rightRegion = attributionRegions(tipFrame, tipName, lineIdx)
-            if rightRegion and TooltipEngine.IsAttributionText(rightRegion:GetText()) then
-                tagIdx = lineIdx
-                break
-            end
+    hookClear(tipFrame)
+    local block = ns.Block
+    if block and hasGameData(tipFrame) then
+        if not nameAsked[tipFrame] then
+            nameAsked[tipFrame] = true
+            -- (the block of this fill drawn already: drawn again with the name line)
+            block.Refresh(tipFrame)
         end
-    end
-    if not tagIdx then
-        tipFrame:AddDoubleLine(" ", TooltipEngine.ATTRIBUTION_TEXT, 0, 0, 0, ATTRIBUTION_R, ATTRIBUTION_G, ATTRIBUTION_B)
-        attributedTooltips[tipFrame] = true
         return
     end
-
-    -- Lines added below the attribution line: move them up one row.
-    local rowsBelow, lastFilled = {}, nil
-    for lineIdx = tagIdx + 1, numLines do
-        local lineCopy = snapshotLine(tipFrame, tipName, lineIdx)
-        if not lineCopy then return end   -- unreadable line below: leave everything as it is
-        rowsBelow[lineIdx] = lineCopy
-        if lineCopy.filled then lastFilled = lineIdx end
+    if nameAdded[tipFrame] or type(tipFrame.AddDoubleLine) ~= "function" then return end
+    -- one name line per tooltip: none when our block draws it on this tooltip or the game's rows have it
+    -- (2026-12-03 dev check: "EzWoW - Tooltip" twice)
+    if block and ((type(block.TagShown) == "function" and block.TagShown(tipFrame))
+        or (type(block.GameHasTag) == "function" and block.GameHasTag(tipFrame))) then
+        nameAdded[tipFrame] = true
+        return
     end
-    if not lastFilled then return end
-    for lineIdx = tagIdx, lastFilled - 1 do
-        writeLine(tipFrame, tipName, lineIdx, rowsBelow[lineIdx + 1])
-    end
-    writeLine(tipFrame, tipName, lastFilled, ATTRIBUTION_LINE)
-    -- the rows moved keep the font of the row they came to (the name line's
-    -- small one): every row gets the size of what it holds now
-    local sizer = _G.EzWoWTooltipTagSizer
-    if sizer and sizer.Refit then pcall(sizer.Refit, tipFrame) end
-    -- rows keep the size of the text they had: laid out again for the text
-    -- they hold now (else a longer one is cut with "...")
-    if tipFrame.IsShown and tipFrame:IsShown() and tipFrame.Show then pcall(tipFrame.Show, tipFrame) end
-end
-
--- The game fills a bag slot's or a bar button's tooltip again every 0.2 s while the mouse rests on it
--- (owner:UpdateTooltip). The lines a part of this addon adds for the same thing then come again from the
--- last fill for FILL_REUSE_FOR seconds instead of being worked out again (2026-11-27: on a piece of gear
--- and its comparison tooltips that work came five times a second while the mouse rested on it).
--- They come again through the very calls that added them (AddLine / AddDoubleLine and all their
--- arguments, seen while compute() runs). Rows read back lost how they were added: CanWordWrap() is true
--- on this client also for a line added without wrap, so every reused line wrapped, the tooltip went narrow
--- and tall and wide again at the next worked-out fill, jumped to the other side of the mouse, and a piece
--- of gear's comparison tooltip went away for a moment (2026-11-27 user video).
--- key: what the lines depend on (nil: never reused). compute() adds the lines and answers false when they
--- are not final yet (a row still loading), so the next fill works them out again. -> true when reused
-local FILL_REUSE_FOR = 1.0
-local lastFills = PlatformBridge.weakTable()    -- tooltip -> { key, at, base, calls }
-local fillCalls = PlatformBridge.weakTable()    -- tooltip -> its AddLine / AddDoubleLine calls while compute() runs
-local fillHooked = PlatformBridge.weakTable()   -- tooltip -> true: those calls are seen, false: they cannot be
-
-local function fillCallRecorder(isDouble)
-    return function(tipFrame, ...)
-        local calls = fillCalls[tipFrame]
-        if calls then calls[#calls + 1] = { isDouble, select("#", ...), ... } end
-    end
-end
-local recordLine, recordDoubleLine = fillCallRecorder(false), fillCallRecorder(true)
-
--- a post hook on the tooltip's own AddLine / AddDoubleLine (it only looks while compute() runs)
-local function seeFillCalls(tipFrame)
-    local hooked = fillHooked[tipFrame]
-    if hooked ~= nil then return hooked end
-    hooked = (type(hooksecurefunc) == "function" and type(tipFrame.AddLine) == "function"
-        and type(tipFrame.AddDoubleLine) == "function"
-        and pcall(hooksecurefunc, tipFrame, "AddLine", recordLine)
-        and pcall(hooksecurefunc, tipFrame, "AddDoubleLine", recordDoubleLine)) == true
-    fillHooked[tipFrame] = hooked
-    return hooked
-end
-
-function TooltipEngine.FillLines(tipFrame, key, compute)
-    local okNum, base = pcall(tipFrame.NumLines, tipFrame)
-    base = okNum and tonumber(PlatformBridge.nosecret(base)) or nil
-    local now = GetTime and GetTime() or 0
-    local last = lastFills[tipFrame]
-    if last and key ~= nil and last.key == key and base == last.base and now >= last.at and now - last.at < FILL_REUSE_FOR then
-        for _, call in ipairs(last.calls) do
-            local addRow = call[1] and tipFrame.AddDoubleLine or tipFrame.AddLine
-            addRow(tipFrame, unpackValues(call, 3, call[2] + 2))
-        end
-        return true
-    end
-    lastFills[tipFrame] = nil
-    -- worked out without keeping: no key, a fill inside this tooltip's own fill, or calls that cannot be seen
-    if key == nil or not base or fillCalls[tipFrame] or not seeFillCalls(tipFrame) then
-        compute()
-        return false
-    end
-    local calls = {}
-    fillCalls[tipFrame] = calls
-    local okCompute, final = pcall(compute)
-    fillCalls[tipFrame] = nil
-    if not okCompute then error(final, 0) end
-    local okAfter, after = pcall(tipFrame.NumLines, tipFrame)
-    after = okAfter and tonumber(PlatformBridge.nosecret(after)) or nil
-    -- kept only when every new row came from a seen call (rows changed another way are worked out again)
-    if final ~= false and after and after - base == #calls then
-        lastFills[tipFrame] = { key = key, at = now, base = base, calls = calls }
-    end
-    return false
+    tipFrame:AddDoubleLine(" ", TooltipEngine.ATTRIBUTION_TEXT, 0, 0, 0, ATTRIBUTION_R, ATTRIBUTION_G, ATTRIBUTION_B)
+    nameAdded[tipFrame] = true
 end
 
 -- The game sometimes answers the refill of an item tooltip it showed in full a moment ago with nothing but
@@ -655,7 +493,9 @@ function TooltipEngine.KeepItemLines(tipFrame, tooltipData)
         local row = look.rows[index]
         local leftColor, rightColor = row.leftColor, row.rightColor
         local leftText = type(row.leftText) == "string" and row.leftText or " "
-        if row.rightShown and type(row.rightText) == "string" and row.rightText ~= "" then
+        if TooltipEngine.IsAttributionText(row.rightText) or TooltipEngine.IsAttributionText(row.leftText) then
+            -- (our name line is never put back in the game's rows: the row block draws it)
+        elseif row.rightShown and type(row.rightText) == "string" and row.rightText ~= "" then
             tipFrame:AddDoubleLine(leftText, row.rightText, leftColor[1], leftColor[2], leftColor[3],
                 rightColor[1], rightColor[2], rightColor[3])
         else
@@ -669,6 +509,113 @@ function TooltipEngine.KeepItemLines(tipFrame, tooltipData)
     end
     local kept = TooltipEngine.stubKept
     kept.count, kept.at, kept.id = (kept.count or 0) + 1, now, id
+    return true
+end
+
+-- A comparison tooltip (the equipped item beside an item's tooltip) is filled by the game only when the
+-- main tooltip is filled again. When the equipped item's data was away it came as the one red "Retrieving
+-- item information" line and stayed so while the mouse rested on an icon that does not fill its tooltip
+-- again (2026-12-04 user screenshot: a dungeon loot icon). The item's data is asked for, and the comparison
+-- is shown again when the answer comes (or after a short wait), at most COMPARE_TRIES times for one item on
+-- one main tooltip and owner.
+local COMPARE_TIPS = {
+    ShoppingTooltip1 = true, ShoppingTooltip2 = true,
+    ItemRefShoppingTooltip1 = true, ItemRefShoppingTooltip2 = true,
+}
+local COMPARE_TRIES = 3
+local COMPARE_WAIT = { 0.5, 1.0, 2.0 }          -- seconds to the next try when no load answer comes first
+local compareWatch = PlatformBridge.weakTable() -- comparison tooltip -> { tip, main, owner, id, tries, token }
+local compareEvents
+TooltipEngine.compareRetries = 0                -- comparisons shown again (dev check, tests)
+
+local function frameOwner(frame)
+    if type(frame) ~= "table" or type(frame.GetOwner) ~= "function" then return nil end
+    local ok, owner = pcall(frame.GetOwner, frame)
+    return ok and owner or nil
+end
+
+local function frameShown(frame)
+    if type(frame) ~= "table" or type(frame.IsShown) ~= "function" then return false end
+    local ok, isShown = pcall(frame.IsShown, frame)
+    return ok and PlatformBridge.nosecret(isShown) == true
+end
+
+local function firstRowText(tipFrame)
+    local tipName = tipFrame.GetName and PlatformBridge.nosecret(tipFrame:GetName())
+    if type(tipName) ~= "string" then return nil end
+    local region = attributionRegions(tipFrame, tipName, 1)
+    local text = region and region:GetText()
+    if PlatformBridge.issecret(text) then return nil end
+    return text
+end
+
+-- the game's one-line answer (this addon may have put the item's icon in front of it)
+local function isStubRow(text)
+    local stub = _G.RETRIEVING_ITEM_INFO
+    return type(text) == "string" and type(stub) == "string" and stub ~= "" and text:find(stub, 1, true) ~= nil
+end
+
+local function compareStuck(w)
+    local tipFrame = w.tip
+    return compareWatch[tipFrame] == w and frameShown(tipFrame) and frameShown(w.main)
+        and frameOwner(tipFrame) == w.main and frameOwner(w.main) == w.owner
+        and isStubRow(firstRowText(tipFrame))
+end
+
+local function retryCompare(w, token)
+    if w.token ~= token then return end
+    w.token = nil
+    if not compareStuck(w) then return end
+    local showCompare = _G.GameTooltip_ShowCompareItem
+    if type(showCompare) ~= "function" then return end
+    w.tries = w.tries + 1
+    TooltipEngine.compareRetries = TooltipEngine.compareRetries + 1
+    -- (the anchor the game used for this main tooltip; its own default otherwise)
+    local manager = _G.TooltipComparisonManager
+    local anchor = type(manager) == "table" and manager.tooltip == w.main and manager.anchorFrame or nil
+    pcall(showCompare, w.main, anchor)
+end
+
+local function onCompareItemLoad(_, _, rawID)
+    local id = tonumber(PlatformBridge.nosecret(rawID))
+    local waiting = false
+    for _, w in pairs(compareWatch) do
+        if w.token then
+            waiting = true
+            if w.id == id then
+                local token = w.token
+                C_Timer.After(0.05, function() retryCompare(w, token) end)
+            end
+        end
+    end
+    if not waiting and compareEvents then pcall(compareEvents.UnregisterEvent, compareEvents, "ITEM_DATA_LOAD_RESULT") end
+end
+
+-- the item post-call on a comparison tooltip; -> true when it came as the one-line answer and is watched
+function TooltipEngine.WatchCompareStub(tipFrame, tooltipData)
+    if type(tipFrame) ~= "table" or type(tooltipData) ~= "table" then return false end
+    local tipName = tipFrame.GetName and PlatformBridge.nosecret(tipFrame:GetName())
+    if not COMPARE_TIPS[tipName] or not isStubRow(firstRowText(tipFrame)) then return false end
+    local id = tonumber(PlatformBridge.nosecret(tooltipData.id))
+    local main = frameOwner(tipFrame)
+    if not id or not main then return false end
+    local owner = frameOwner(main)
+    local w = compareWatch[tipFrame]
+    if not w or w.main ~= main or w.owner ~= owner or w.id ~= id then
+        w = { tip = tipFrame, main = main, owner = owner, id = id, tries = 0 }
+        compareWatch[tipFrame] = w
+    end
+    if w.tries >= COMPARE_TRIES or w.token then return true end
+    local token = {}
+    w.token = token
+    if not compareEvents and type(CreateFrame) == "function" then
+        compareEvents = CreateFrame("Frame")
+        compareEvents:SetScript("OnEvent", onCompareItemLoad)
+    end
+    if compareEvents then pcall(compareEvents.RegisterEvent, compareEvents, "ITEM_DATA_LOAD_RESULT") end
+    local request = C_Item and C_Item.RequestLoadItemDataByID
+    if type(request) == "function" then pcall(request, id) end
+    C_Timer.After(COMPARE_WAIT[w.tries + 1] or 2, function() retryCompare(w, token) end)
     return true
 end
 

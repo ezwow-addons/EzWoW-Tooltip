@@ -44,14 +44,20 @@ function AuctionPriceScanner.prepareAuctionStorage()
     return EzWoW_TooltipDB.auctionPrices, EzWoW_TooltipDB.auctionTimes
 end
 
+-- (counted again only after a scan stored prices, or when the table is another one: not on every hover of
+-- the scan button)
+local priceCount = { n = nil, of = nil, rev = -1 }
+local pricesRevision = 0
 function addon:CountCachedAuctionPrices()
     local prices = EzWoW_TooltipDB and EzWoW_TooltipDB.auctionPrices
     if type(prices) ~= "table" then return 0 end
-    local totalCount2 = 0
+    if priceCount.n and priceCount.of == prices and priceCount.rev == pricesRevision then return priceCount.n end
+    local total = 0
     for _, entryValue in pairs(prices) do
-        if entryValue then totalCount2 = totalCount2 + 1 end
+        if entryValue then total = total + 1 end
     end
-    return totalCount2
+    priceCount.n, priceCount.of, priceCount.rev = total, prices, pricesRevision
+    return total
 end
 
 function AuctionPriceScanner.notifyAuctionMessage(msg, showBanner)
@@ -86,6 +92,10 @@ function AuctionPriceScanner.commitSessionMinPrices(minMap)
     end
     if updated > 0 then
         EzWoW_TooltipDB.auctionLastScan = currentTime
+        pricesRevision = pricesRevision + 1
+        -- the auction rows shown read the new prices (filled in where they are)
+        local items = ns.DropSourceInspector
+        if items and items.BumpSoon then items.BumpSoon("auction") end
     end
     return updated
 end
@@ -551,9 +561,7 @@ function addon:BeginAuctionHousePriceScan(isAuto)
         end
 
         if canQueryAll then
-            if ITEM_QUALITY_COLORS and not ITEM_QUALITY_COLORS[-1] then
-                ITEM_QUALITY_COLORS[-1] = { r = 0, g = 0, b = 0 }
-            end
+            -- (nothing is written into the game's quality colour table: that tainted it for secure code)
             ahScanState.scannedSession = ahScanState.session
             ahScanState.lastReqTime = currentTime
             ahScanState.waiting = false

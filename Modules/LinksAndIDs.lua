@@ -1,17 +1,20 @@
 --===========================================================================
 -- EzWoW - Tooltip
--- Modules/LinksAndIDs.lua : Spell, Item & Aura Icon Prefix and Entry ID Appender
+-- Modules/LinksAndIDs.lua : title decorations (icon, Korean / English name, quality border) and the ID and
+-- mount rows (row providers of our block)
 --===========================================================================
+-- The game's first row is edited in the post-call of each fill, before the game shows the tooltip (an icon
+-- before it, the name in the other language after it); the game writes that row again on every fill, so the
+-- edit is made again with it and never moves a row. Everything else here is a row of our block:
+-- * ID rows (items, spells, auras, quest links) when "always show IDs" is on or Shift / Ctrl / Alt is
+--   held (a modifier draws only our block again).
+-- * The mount rows of a mount aura (where it comes from, collected, its description).
+-- KeepItemLines (Core/Base.lua) runs first in an item fill: a one-line "retrieving" answer of an item shown
+-- a moment ago gets its game rows back.
+-- Nothing here shows, hides, re-owns or refreshes a tooltip.
 local addonName, ns = ...
--- every EzWoW line on the game's tooltips can be turned off at once (Game Menu >
--- Options > AddOns > EzWoW - Data Sharing; Libs/EzWoWShare TooltipLinesOn)
-local function ezTipsOn()
-    local share = _G.EzWoW_Share
-    if type(share) ~= "table" or type(share.TooltipLinesOn) ~= "function" then return true end
-    local ok, on = pcall(share.TooltipLinesOn)
-    return not ok or on ~= false
-end
 local type, pairs, ipairs, tonumber, tostring, select, pcall = type, pairs, ipairs, tonumber, tostring, select, pcall
+local Kit = ns.Kit
 
 local EntryIdentifierAppender = ns.EntryIdentifierAppender or {}
 ns.EntryIdentifierAppender = EntryIdentifierAppender
@@ -31,17 +34,16 @@ local format = string.format
 -----------------------------------------------------------------------------
 
 function EntryIdentifierAppender.prefixTitleIcon(tip, tex)
-    if not ezTipsOn() then return end
     tex = nosecret(tex)
     if not tex or tex == "" or not tip then return end
     local tipName = tip.GetName and tip:GetName()
     if type(tipName) ~= "string" or issecret(tipName) then return end
     local line1 = _G[tipName .. "TextLeft1"]
-    local extractSafeTooltipText = line1 and nosecret(line1:GetText())
-    if not extractSafeTooltipText or extractSafeTooltipText == "" then return end
+    local titleText = line1 and nosecret(line1:GetText())
+    if not titleText or titleText == "" then return end
     local tag = format("|T%s:16:16:0:0:32:32:2:30:2:30|t ", tostring(tex))
-    if not extractSafeTooltipText:find("^|T") then
-        line1:SetFormattedText("%s%s", tag, extractSafeTooltipText)
+    if not titleText:find("^|T") then
+        line1:SetFormattedText("%s%s", tag, titleText)
     end
 end
 
@@ -73,10 +75,10 @@ function EntryIdentifierAppender.extractItemQuality(link)
         local hex = tostring(link):match("|c([%x]+)|H")
         if hex and #hex >= 8 then
             local rgb = hex:sub(3):lower()
-            for priorityQueue = 0, 8 do
-                local _, _, _, qHex = GetItemQualityColor(priorityQueue)
+            for q = 0, 8 do
+                local _, _, _, qHex = GetItemQualityColor(q)
                 if qHex and qHex:lower():find(rgb, 1, true) then
-                    quality = priorityQueue
+                    quality = q
                     break
                 end
             end
@@ -92,83 +94,120 @@ function EntryIdentifierAppender.onItemTooltip(tip, link)
     link = link or select(2, platformHelper.GetTooltipItem(tip))
     if not link or issecret(link) then return end
     local quality, tex = EntryIdentifierAppender.extractItemQuality(link)
-
-    if addon.db.item.coloredItemBorder then
+    local cfg = addon.db and addon.db.item or {}
+    if cfg.coloredItemBorder then
         quality = nosecret(quality)
         if quality and quality >= 0 then
-            local rowEntry, greenVal, buttonWidget = GetItemQualityColor(quality)
-            bus:trigger("tooltip.style.border.color", tip, rowEntry, greenVal, buttonWidget)
-        else
+            local r, g, b = GetItemQualityColor(quality)
+            bus:trigger("tooltip.style.border.color", tip, r, g, b)
+        elseif addon.db and addon.db.general and addon.db.general.borderColor then
             bus:trigger("tooltip.style.border.color", tip, unpack(addon.db.general.borderColor))
         end
     end
-
-    if addon.db.item.showItemIcon and tex then
+    if cfg.showItemIcon and tex then
         EntryIdentifierAppender.prefixTitleIcon(tip, tex)
     end
 end
 
+-- the title of an item: icon, quality border, the name in the other language
+function EntryIdentifierAppender.decorateItem(tip, link)
+    EntryIdentifierAppender.onItemTooltip(tip, link)
+    local itemID = type(link) == "string" and tonumber(link:match("item:(%d+)")) or nil
+    if addon.AppendDualNameToTitle then addon.AppendDualNameToTitle(tip, "item", itemID) end
+end
+
+-- The item post-call: the game rows kept first, then the title decorated in the fill itself (the game lays
+-- the title out with it right after; never held for the show delay, which would edit a title already laid
+-- out), then the signal others listen to (the model preview of the unit side leaves).
 platformHelper.AddTooltipPostCall("Item", "OnTooltipSetItem", function(tip, data)
     if not addon.IsDecoratableTooltip(tip) then return end
     -- the game's one-line "retrieving" answer for an item shown in full a moment ago: its rows stay
     -- (Core/Base.lua KeepItemLines); before anything of this addon is added
-    if addon.KeepItemLines then pcall(addon.KeepItemLines, tip, data) end
+    local okKeep, kept = false, false
+    if addon.KeepItemLines then okKeep, kept = pcall(addon.KeepItemLines, tip, data) end
+    -- a comparison tooltip left at that line: shown again once the item's data is there (Core/Base.lua)
+    if not (okKeep and kept) and addon.WatchCompareStub then pcall(addon.WatchCompareStub, tip, data) end
     local _, link = platformHelper.GetTooltipItem(tip, data)
     if link then
+        EntryIdentifierAppender.decorateItem(tip, link)
         bus:trigger("tooltip:item", tip, link)
     end
 end)
 
-if EmbeddedItemTooltip_OnTooltipSetItem then
+-- An item shown inside another tooltip (an embedded item frame): its rows go on the tooltip it sits in,
+-- when that one shows no item of its own.
+if type(_G.EmbeddedItemTooltip_OnTooltipSetItem) == "function" then
     hooksecurefunc("EmbeddedItemTooltip_OnTooltipSetItem", function(sub)
-        local parentFrame = sub:GetParent()
-        if not parentFrame or not addon.IsDecoratableTooltip(parentFrame) then return end
-        local _, link = platformHelper.GetTooltipItem(parentFrame)
-        if link then
-            bus:trigger("tooltip:item", parentFrame, link)
+        if type(sub) ~= "table" or type(sub.GetParent) ~= "function" then return end
+        local okP, parentFrame = pcall(sub.GetParent, sub)
+        if not okP or not addon.IsDecoratableTooltip(parentFrame) then return end
+        local own = type(parentFrame.GetPrimaryTooltipData) == "function" and select(2, pcall(parentFrame.GetPrimaryTooltipData, parentFrame))
+        local itemType = Enum and Enum.TooltipDataType and Enum.TooltipDataType.Item
+        if type(own) == "table" and not issecret(own) and nosecret(own.type) == itemType then return end
+        local inner = type(sub.Tooltip) == "table" and sub.Tooltip or sub
+        local okD, data = false, nil
+        if type(inner.GetPrimaryTooltipData) == "function" then okD, data = pcall(inner.GetPrimaryTooltipData, inner) end
+        if okD and type(data) == "table" and not issecret(data) then
+            bus:trigger("tooltip:block", parentFrame, "item", data)
         end
     end)
 end
 
-bus:attachTrigger("tooltip:item", function(_, tip, link)
-    EntryIdentifierAppender.onItemTooltip(tip, link)
-end)
-
 -----------------------------------------------------------------------------
--- On Spell Tooltip
+-- Spells: background and border colours, icon, the other language's name
 -----------------------------------------------------------------------------
 
 function EntryIdentifierAppender.onSpellTooltip(tip, spellId)
-    local activeCfg = addon.db.spell
+    local activeCfg = addon.db and addon.db.spell or {}
     if activeCfg.background then
-        local themeColor = activeCfg.background
-        bus:trigger("tooltip.style.bg.color", tip, themeColor[1], themeColor[2], themeColor[3], themeColor[4])
+        local c = activeCfg.background
+        bus:trigger("tooltip.style.bg.color", tip, c[1], c[2], c[3], c[4])
     end
     if activeCfg.borderColor then
-        local themeColor = activeCfg.borderColor
-        bus:trigger("tooltip.style.border.color", tip, themeColor[1], themeColor[2], themeColor[3], themeColor[4])
+        local c = activeCfg.borderColor
+        bus:trigger("tooltip.style.border.color", tip, c[1], c[2], c[3], c[4])
     end
     if activeCfg.showIcon then
         spellId = nosecret(spellId) or select(2, platformHelper.GetTooltipSpell(tip))
-        local tex = GetSpellTexture(spellId)
-        EntryIdentifierAppender.prefixTitleIcon(tip, tex)
+        EntryIdentifierAppender.prefixTitleIcon(tip, GetSpellTexture(spellId))
     end
 end
 
+-- (decorated in the fill like items; the signal after it is for the others listening)
 platformHelper.AddTooltipPostCall("Spell", "OnTooltipSetSpell", function(tip, data)
     if not addon.IsDecoratableTooltip(tip) then return end
     local _, spellId = platformHelper.GetTooltipSpell(tip, data)
+    EntryIdentifierAppender.onSpellTooltip(tip, spellId)
+    if addon.AppendDualNameToTitle then addon.AppendDualNameToTitle(tip, "spell", tonumber(nosecret(spellId))) end
     bus:trigger("tooltip:spell", tip, spellId)
 end)
 
-bus:attachTrigger("tooltip:spell", function(_, tip, spellId)
-    EntryIdentifierAppender.onSpellTooltip(tip, spellId)
+-- quest links: the title in the other language
+platformHelper.AddTooltipPostCall("Quest", nil, function(tip, data)
+    if not addon.IsDecoratableTooltip(tip) or type(data) ~= "table" or issecret(data) then return end
+    local questID = tonumber(nosecret(data.id))
+    if questID and questID > 0 and addon.AppendDualNameToTitle then addon.AppendDualNameToTitle(tip, "quest", questID) end
 end)
+
+-- auras: the spell's icon before the title (no aura API: works in combat)
+platformHelper.AddTooltipPostCall("UnitAura", nil, function(tip, data)
+    if not addon.IsDecoratableTooltip(tip) or type(data) ~= "table" or issecret(data) then return end
+    EntryIdentifierAppender.onAuraTooltip(tip, data.id)
+end)
+
+-- (also called from the unit side's aura post-call; only the icon: the rows come from the providers below)
+function EntryIdentifierAppender.onAuraTooltip(tip, spellId)
+    spellId = tonumber(nosecret(spellId))
+    if not tip or not spellId then return end
+    if addon.db and addon.db.spell and addon.db.spell.showIcon then
+        EntryIdentifierAppender.prefixTitleIcon(tip, GetSpellTexture(spellId))
+    end
+end
 
 if ItemRefTooltip and ItemRefTooltip.SetHyperlink then
     hooksecurefunc(ItemRefTooltip, "SetHyperlink", function(tip, link)
         link = nosecret(link)
-        if not link or not addon.db.quest.coloredQuestBorder then return end
+        if type(link) ~= "string" or not (addon.db and addon.db.quest and addon.db.quest.coloredQuestBorder) then return end
         local schema, entityID, level = link:match("|?H?(%a+):(%d+):([%-%d]+)")
         if schema and schema:lower() == "quest" then
             level = tonumber(level)
@@ -183,192 +222,142 @@ if ItemRefTooltip and ItemRefTooltip.SetHyperlink then
     end)
 end
 
-local mountBySpell = {}
-
-if C_MountJournal and C_MountJournal.GetMountIDs then
-    bus:attachEvent("PLAYER_LOGIN", function()
-        for _, mountID in ipairs(C_MountJournal.GetMountIDs()) do
-            local _, spellID, _, _, _, _, _, _, _, _, hasCollected = C_MountJournal.GetMountInfoByID(mountID)
-            if spellID then
-                mountBySpell[spellID] = { id = mountID, collected = hasCollected }
-            end
-        end
-    end)
-
-    -- only without the UnitAura tooltip data type; otherwise onAuraTooltip adds these lines
-    local hasAuraPostCall = _G.TooltipDataProcessor and _G.Enum and _G.Enum.TooltipDataType and _G.Enum.TooltipDataType.UnitAura
-    if GameTooltip.SetUnitAura and not hasAuraPostCall then
-        hooksecurefunc(GameTooltip, "SetUnitAura", function(tip, unit, index, filter)
-            local spellID = platformHelper.GetUnitAuraSpellAndIcon(unit, index, filter)
-            if EntryIdentifierAppender.appendMountLines(tip, spellID) then
-                addon.AttributeTooltip(tip)
-                tip:Show()
-            end
-        end)
-    end
-end
-
--- returns true when lines were added
-function EntryIdentifierAppender.appendMountLines(tip, spellID)
-    if not ezTipsOn() then return false end
-    spellID = tonumber(nosecret(spellID))
-    local entry = spellID and mountBySpell[spellID]
-    if not tip or not entry or not C_MountJournal then return false end
-    local okExtra, _, desc, sourceVal = pcall(C_MountJournal.GetMountInfoExtraByID, entry.id)
-    if not okExtra then return false end
-    -- read at hover time: the login cache goes stale after learning a mount
-    local collected = entry.collected
-    local okInfo, _, _, _, _, _, _, _, _, _, _, hasCollected = pcall(C_MountJournal.GetMountInfoByID, entry.id)
-    if okInfo then collected = hasCollected end
-    tip:AddLine(" ")
-    if sourceVal and sourceVal ~= "" then
-        tip:AddLine(sourceVal, 1, 1, 1)
-    end
-    if collected then
-        tip:AddLine(COLLECTED or "Collected", 0.1, 1, 0.1)
-    end
-    if desc and desc ~= "" then
-        tip:AddLine(desc, 1, 0.82, 0, true)
-    end
-    return true
-end
-
 -----------------------------------------------------------------------------
--- Want Idrow
+-- ID rows
 -----------------------------------------------------------------------------
-
 local ID_LABELS = {
     item        = ID or "ID",
     spell       = STAT_CATEGORY_SPELL or "Spell",
+    aura        = STAT_CATEGORY_SPELL or "Spell",
     quest       = QUESTS_LABEL or "Quest",
     achievement = ACHIEVEMENT_BUTTON or "Achievement",
     npc         = "NPC",
 }
 
+local function modifierDown(fnName)
+    local fn = _G[fnName]
+    if type(fn) ~= "function" then return false end
+    local ok, down = pcall(fn)
+    return ok and Kit.Bool(down) == true
+end
+
 function EntryIdentifierAppender.wantIDRow()
-    return addon.db.general.alwaysShowIdInfo
-        or IsShiftKeyDown()
-        or IsControlKeyDown()
-        or IsAltKeyDown()
+    local gen = addon.db and addon.db.general
+    return (gen and gen.alwaysShowIdInfo) or modifierDown("IsShiftKeyDown") or modifierDown("IsControlKeyDown")
+        or modifierDown("IsAltKeyDown")
 end
 
--- true only when this exact ID row is already on the tooltip (a price or
--- stat line that happens to contain the same number does not count)
-function EntryIdentifierAppender.hasIDRow(tip, rowText)
-    local tipName = tip and tip.GetName and nosecret(tip:GetName())
-    if type(tipName) ~= "string" or not tip.NumLines then return false end
-    for lineIdx = 2, tip:NumLines() do
-        local left = _G[tipName .. "TextLeft" .. lineIdx]
-        if left and nosecret(left:GetText()) == rowText then return true end
-    end
-    return false
+function EntryIdentifierAppender.idRowText(kind, rawId)
+    local label = rawget(addon.L, kind .. ".id") or ID_LABELS[kind] or ID or "ID"
+    return format("%s: |cffffffff%s|r", label, tostring(rawId))
 end
 
-function EntryIdentifierAppender.appendIDRow(tip, kind, rawId)
-    if not ezTipsOn() then return end
-    rawId = nosecret(rawId)
-    if not rawId or rawId == "" or not EntryIdentifierAppender.wantIDRow() then return end
-    local formatLocalizedLabel = rawget(addon.L, kind .. ".id") or ID_LABELS[kind] or ID or "ID"
-    local extractSafeTooltipText = format("%s: |cffffffff%s|r", formatLocalizedLabel, tostring(rawId))
-    if EntryIdentifierAppender.hasIDRow(tip, extractSafeTooltipText) then return end
-    tip:AddLine(extractSafeTooltipText, 1, 0.82, 0)
-    addon.AttributeTooltip(tip)
-    tip:Show()
+local function idRow(kind, id)
+    return { text = EntryIdentifierAppender.idRowText(kind, id), r = 1, g = 0.82, b = 0 }
 end
 
-function EntryIdentifierAppender.appendLinkID(tip, link)
-    link = nosecret(link)
-    if not link then return end
-    local kind, entityID = link:match("|?H?(%a+):(%d+)")
-    if kind and entityID then
-        EntryIdentifierAppender.appendIDRow(tip, kind:lower(), entityID)
-    end
+-- the recipe a recipe result tooltip shows (its spell row under the item's own ID)
+local RECIPE_GETTERS = { GetRecipeResultItem = true, GetRecipeReagentItem = false }
+local function recipeOf(tip)
+    if type(tip) ~= "table" or type(tip.GetPrimaryTooltipInfo) ~= "function" then return nil end
+    local ok, info = pcall(tip.GetPrimaryTooltipInfo, tip)
+    if not ok or type(info) ~= "table" or issecret(info) then return nil end
+    local getter = nosecret(info.getterName)
+    local args = info.getterArgs
+    if not (getter and RECIPE_GETTERS[getter]) or type(args) ~= "table" then return nil end
+    return tonumber(nosecret(args[1]))
 end
 
-bus:attachTrigger("tooltip:item", function(_, tip, link)
-    EntryIdentifierAppender.appendLinkID(tip, link)
-end)
-
-bus:attachTrigger("tooltip:spell", function(_, tip, spellId)
-    spellId = spellId or select(2, platformHelper.GetTooltipSpell(tip))
-    EntryIdentifierAppender.appendIDRow(tip, "spell", spellId)
-end)
-
-if GameTooltip.SetRecipeResultItem then
-    hooksecurefunc(GameTooltip, "SetRecipeResultItem", function(tip, recipeId)
-        EntryIdentifierAppender.appendIDRow(tip, "spell", recipeId)
-    end)
-end
-
-if GameTooltip.SetRecipeRankInfo then
-    hooksecurefunc(GameTooltip, "SetRecipeRankInfo", function(tip, recipeId)
-        EntryIdentifierAppender.appendIDRow(tip, "spell", recipeId)
-    end)
-end
-
-if GameTooltip.SetArtifactPowerByID and C_ArtifactUI and C_ArtifactUI.GetPowerInfo then
-    hooksecurefunc(GameTooltip, "SetArtifactPowerByID", function(tip, powerId)
-        local apiInfo = C_ArtifactUI.GetPowerInfo(powerId)
-        if apiInfo and apiInfo.spellID then
-            EntryIdentifierAppender.appendIDRow(tip, "spell", apiInfo.spellID)
-        end
-    end)
-end
-
-function EntryIdentifierAppender.bindAuraIDs(method)
-    if not GameTooltip[method] then return end
-    local defaultFilter = (method == "SetUnitDebuff") and "HARMFUL" or "HELPFUL"
-    hooksecurefunc(GameTooltip, method, function(tip, unit, index, filter)
-        local spellId, tex = platformHelper.GetUnitAuraSpellAndIcon(unit, index, nosecret(filter) or defaultFilter)
-        if spellId then
-            EntryIdentifierAppender.appendIDRow(tip, "spell", spellId)
-        end
-        if addon.db.spell.showIcon then
-            EntryIdentifierAppender.prefixTitleIcon(tip, tex)
-        end
-    end)
-end
-
-EntryIdentifierAppender.bindAuraIDs("SetUnitAura")
-EntryIdentifierAppender.bindAuraIDs("SetUnitBuff")
-EntryIdentifierAppender.bindAuraIDs("SetUnitDebuff")
-
--- called from the UnitAura post-call (AuraCasterAndPTR.lua), which also covers
--- the Set*ByAuraInstanceID methods; uses no aura API, so it works in combat
-function EntryIdentifierAppender.onAuraTooltip(tip, spellId)
-    if not ezTipsOn() then return end
-    spellId = tonumber(nosecret(spellId))
-    if not tip or not spellId then return end
-    if addon.db.spell.showIcon then
-        EntryIdentifierAppender.prefixTitleIcon(tip, GetSpellTexture(spellId))
-    end
-    if EntryIdentifierAppender.appendMountLines(tip, spellId) then
-        addon.AttributeTooltip(tip)
-        if tip:IsShown() then tip:Show() end
-    end
-    EntryIdentifierAppender.appendIDRow(tip, "spell", spellId)
-end
-
-bus:attachTrigger("tooltip:unit:post", function(_, tip, unit)
-    if not tip or not unit or nosecret(UnitIsPlayer(unit)) then return end
-    local guid = nosecret(UnitGUID(unit))
-    if type(guid) ~= "string" then return end
+local function npcOf(guid)
+    if type(guid) ~= "string" then return nil end
     local kind, npcId = guid:match("^(%a+)%-[^%-]*%-[^%-]*%-[^%-]*%-[^%-]*%-(%d+)")
-    if kind == "Creature" or kind == "Vehicle" then
-        EntryIdentifierAppender.appendIDRow(tip, "npc", npcId)
-    end
+    if kind == "Creature" or kind == "Vehicle" then return tonumber(npcId) end
+    return nil
+end
+EntryIdentifierAppender.npcOf = npcOf
+
+local function modifierState()
+    return (modifierDown("IsControlKeyDown") and "c" or "") .. (modifierDown("IsAltKeyDown") and "a" or "")
+        .. ((addon.db and addon.db.general and addon.db.general.alwaysShowIdInfo) and "1" or "0")
+end
+
+local idSpec = {
+    -- (an NPC's ID row is a unit row: Modules/Units/Rows.lua)
+    id = "EzWoW-Tooltip:id", api = 1, kinds = { "item", "spell", "aura", "quest" }, slot = "id", builtin = true,
+    version = function() return addon.GetActiveLocale() .. modifierState() end,
+    rows = function(ctx)
+        if not EntryIdentifierAppender.wantIDRow() then return nil end
+        local kind = ctx.kind
+        if not ctx.id then return nil end
+        local out = { idRow(kind, ctx.id) }
+        if kind == "item" then
+            local recipe = recipeOf(ctx.tip)
+            if recipe and recipe > 0 then out[2] = idRow("spell", recipe) end
+        end
+        return out
+    end,
+}
+addon.RegisterProvider(idSpec)
+
+-- Ctrl / Alt pressed or let go: the ID rows follow (Shift is handled by the block itself)
+Kit.On(EntryIdentifierAppender, "MODIFIER_STATE_CHANGED", function(_, _, key)
+    if key ~= "LCTRL" and key ~= "RCTRL" and key ~= "LALT" and key ~= "RALT" then return end
+    local gen = addon.db and addon.db.general
+    if gen and gen.alwaysShowIdInfo then return end
+    if ns.Block and ns.Block.OnShift then ns.Block.OnShift() end
 end)
 
-if QuestMapLogTitleButton_OnEnter then
+-- a quest log title's tooltip (the game writes it by hand: no tooltip data) gets the quest's ID row
+if type(_G.QuestMapLogTitleButton_OnEnter) == "function" then
     hooksecurefunc("QuestMapLogTitleButton_OnEnter", function(btn)
-        if btn and btn.questID then
-            EntryIdentifierAppender.appendIDRow(GameTooltip, "quest", btn.questID)
+        local questID = type(btn) == "table" and tonumber(nosecret(btn.questID)) or nil
+        if questID and questID > 0 and GameTooltip and addon.IsDecoratableTooltip(GameTooltip) then
+            bus:trigger("tooltip:block", GameTooltip, "quest", { id = questID, ezQuestLog = true })
         end
     end)
 end
 
-if ItemRefTooltip and ItemRefTooltip.SetHyperlink then
-    hooksecurefunc(ItemRefTooltip, "SetHyperlink", function(tip, link)
-        EntryIdentifierAppender.appendLinkID(tip, link)
-    end)
-end
+-----------------------------------------------------------------------------
+-- Mount auras: where the mount comes from, whether it is collected (read when shown), its description
+-----------------------------------------------------------------------------
+local mountBySpell
+
+local mountSpec = {
+    id = "EzWoW-Tooltip:mount", api = 1, kinds = "aura", slot = "mount", builtin = true,
+    ready = function() return mountBySpell ~= nil end,
+    -- (the mount table, made in the background after login)
+    prepare = function(pause)
+        local journal = _G.C_MountJournal
+        local out = {}
+        if journal and type(journal.GetMountIDs) == "function" and type(journal.GetMountInfoByID) == "function" then
+            local ok, ids = pcall(journal.GetMountIDs)
+            for _, mountID in ipairs(ok and type(ids) == "table" and ids or {}) do
+                local okI, _, spellID = pcall(journal.GetMountInfoByID, mountID)
+                spellID = okI and Kit.Num(spellID) or nil
+                if spellID then out[spellID] = mountID end
+                pause()
+            end
+        end
+        mountBySpell = out
+    end,
+    version = function() return addon.GetActiveLocale() end,
+    rows = function(ctx)
+        local journal = _G.C_MountJournal
+        local mountID = mountBySpell and mountBySpell[ctx.id]
+        if not mountID or not journal or type(journal.GetMountInfoExtraByID) ~= "function" then return nil end
+        local okExtra, _, desc, source = pcall(journal.GetMountInfoExtraByID, mountID)
+        if not okExtra then return nil end
+        local out = { { text = " ", r = 1, g = 1, b = 1 } }
+        source, desc = Kit.Str(source), Kit.Str(desc)
+        if source and source ~= "" then out[#out + 1] = { text = source, r = 1, g = 1, b = 1 } end
+        -- (read now: a mount learned since login)
+        local okInfo, _, _, _, _, _, _, _, _, _, _, collected = pcall(journal.GetMountInfoByID, mountID)
+        if okInfo and Kit.Bool(collected) == true then
+            out[#out + 1] = { text = COLLECTED or "Collected", r = 0.1, g = 1, b = 0.1 }
+        end
+        if desc and desc ~= "" then out[#out + 1] = { text = desc, r = 1, g = 0.82, b = 0, wrap = true } end
+        return out
+    end,
+}
+addon.RegisterProvider(mountSpec)
+EntryIdentifierAppender.mountSpec = mountSpec

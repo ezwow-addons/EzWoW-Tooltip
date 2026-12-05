@@ -86,7 +86,8 @@ end
 -- the signals that put this addon's lines on the game's item, spell and unit
 -- tooltips: not sent while every EzWoW tooltip line is turned off (the look
 -- and the place of the tooltips stay)
-local INFO_SIGNALS = { ["tooltip:item"] = true, ["tooltip:spell"] = true, ["tooltip:unit"] = true, ["tooltip:unit:post"] = true }
+-- ("tooltip:block": our own row block, Core/Block.lua; held with the others while the show delay waits)
+local INFO_SIGNALS = { ["tooltip:item"] = true, ["tooltip:spell"] = true, ["tooltip:unit"] = true, ["tooltip:block"] = true }
 function EventDispatcher:trigger(signalName, ...)
     if INFO_SIGNALS[signalName] then
         if not ezTipsOn() then return end
@@ -96,14 +97,6 @@ function EventDispatcher:trigger(signalName, ...)
         if hold then
             local okHold, isHeld = pcall(hold, signalName, ...)
             if okHold and isHeld then return end
-        end
-        -- the name line once, below every subscriber's lines (Core/Base.lua AttributeTooltip)
-        local engine, tip = _G.EzWoW_Tooltip, ...
-        if type(engine) == "table" and type(engine.BeginAttributionBatch) == "function" and type(tip) == "table" then
-            engine.BeginAttributionBatch(tip)
-            pcall(EventDispatcher.invokeSubscribers, signalSubscribers[signalName], ...)
-            engine.EndAttributionBatch(tip)
-            return
         end
     end
     EventDispatcher.invokeSubscribers(signalSubscribers[signalName], ...)

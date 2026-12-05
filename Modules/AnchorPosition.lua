@@ -1,17 +1,70 @@
 --===========================================================================
 -- EzWoW - Tooltip
--- Modules/AnchorPosition.lua : Dynamic Cursor Follow, Static Anchor & Corner Placement
+-- Modules/AnchorPosition.lua : where the tooltips go and when they show
 --===========================================================================
+-- Placement (the planner below works with numbers only; the rest of this file measures, asks and applies):
+-- * "Follow the mouse": everything that followed it before the 2026-12-03 rewrite still does (user's choice):
+--   the game's world tooltips (units and objects under the mouse), the game's buttons and frames that use its
+--   default anchor (action bars, unit frames), the EzWoW addons' own tooltips (their buttons, bag slots,
+--   windows; EzWoW_Tooltip.FollowCursor) and the game's bag bar (12-01, user). After the screen edge pushed
+--   it back a tooltip never covers the mouse (the cursor no longer flickers over a button's own tooltip).
+-- * A fixed place (static), the game's own place (default), the old corner pins.
+-- * Points are written only when they differ from what is there.
+-- Visibility: the game's tooltip is never hidden or re-owned from here (its OnHide would run as this
+-- addon's code, and the game's later code reading what it wrote there would be tainted). A tooltip that
+-- must not be seen is made transparent until it hides or gets another owner:
+--   hidden in combat (setting) - the mouse left the game window - fade-out off (gone at once, not faded).
+--   The show delay at the end of this file waits the same way.
+-- Nothing of ours on a tooltip takes the mouse; a transparent tooltip we place never sits under it.
 local _, ns = ...
-local type, pairs, ipairs, tonumber, tostring, select, pcall = type, pairs, ipairs, tonumber, tostring, select, pcall
-
-local AnchorPlacementEngine = ns.AnchorPlacementEngine or {}
-ns.AnchorPlacementEngine = AnchorPlacementEngine
+local type, pairs, ipairs, tonumber, tostring, select, pcall, next = type, pairs, ipairs, tonumber, tostring, select, pcall, next
+local abs = math.abs
+-- (the kit is there in the addon; loaded alone, e.g. by an older test, the few calls this file needs)
+local Kit = ns.Kit or _G.EzWoWKit
+if type(Kit) ~= "table" then
+    local function secret(v) return type(issecretvalue) == "function" and issecretvalue(v) == true end
+    Kit = {
+        IsSecret = secret,
+        Num = function(v)
+            if secret(v) then return nil end
+            v = tonumber(v)
+            if v and v == v and v ~= math.huge and v ~= -math.huge then return v end
+            return nil
+        end,
+        Str = function(v)
+            if secret(v) then return nil end
+            if type(v) == "string" then return v end
+            if type(v) == "number" then return tostring(v) end
+            return nil
+        end,
+        Bool = function(v)
+            if secret(v) then return nil end
+            if type(v) == "boolean" then return v end
+            if type(v) == "number" then return v ~= 0 end
+            return nil
+        end,
+        InCombat = function() return type(InCombatLockdown) == "function" and InCombatLockdown() and true or false end,
+        Defer = function(_, fn) fn() end,
+    }
+end
 local TooltipEngine = EzWoW_Tooltip
 local PlatformBridge = ns.compat
 local EventDispatcher = ns.events
 
-local CURSOR_PRESETS = {
+-----------------------------------------------------------------------------
+-- The planner: where a tooltip goes, from numbers alone (nothing here reads or moves a frame).
+-- All numbers are in the tooltip's own units (screen pixels divided by its effective scale), origin at the
+-- bottom left of the screen. The game pushes a tooltip back onto the screen at the edges; a plan is checked
+-- after that push and never covers the mouse.
+--   Place.Cursor(input)      a tooltip that follows the mouse
+--   Place.Comparisons(input) the comparison tooltips next to the main one
+-----------------------------------------------------------------------------
+local max, min, huge = math.max, math.min, math.huge
+local Place = {}
+ns.Place = Place
+
+-- the mouse's corner of the tooltip and its distance from the mouse
+Place.PRESETS = {
     topLeft      = { cp = "BOTTOMRIGHT", cx = -14, cy = 14 },
     topCenter    = { cp = "BOTTOM",      cx = 0,   cy = 22 },
     topRight     = { cp = "BOTTOMLEFT",  cx = 18,  cy = 14 },
@@ -19,217 +72,527 @@ local CURSOR_PRESETS = {
     bottomCenter = { cp = "TOP",         cx = 0,   cy = -26 },
     bottomRight  = { cp = "TOPLEFT",     cx = 22,  cy = -22 },
 }
-TooltipEngine.CURSOR_DIRS = CURSOR_PRESETS
+Place.FLIP_V = { topLeft = "bottomLeft", topCenter = "bottomCenter", topRight = "bottomRight",
+                 bottomLeft = "topLeft", bottomCenter = "topCenter", bottomRight = "topRight" }
+Place.FLIP_H = { topLeft = "topRight", topRight = "topLeft", bottomLeft = "bottomRight", bottomRight = "bottomLeft" }
 
-local LEGACY_ANCHOR_MAP = {
-    BOTTOMRIGHT = "topLeft",
-    BOTTOM      = "topCenter",
-    BOTTOMLEFT  = "topRight",
-    TOPRIGHT    = "bottomLeft",
-    TOP         = "bottomCenter",
-    TOPLEFT     = "bottomRight",
+-- A new tooltip is often drawn narrow and widens a moment later (rows arriving late); placed by its first
+-- width it no longer fitted and jumped to the other side of the mouse (2026-11-23 dev check: 268 px). The
+-- side for a new placement is picked for at least this width; a side already taken is kept by the real width.
+Place.MIN_SIDE_ROOM = 340
+Place.MOUSE_MARGIN = 2   -- the mouse closer than this to the tooltip counts as covered
+Place.REST_PX = 4        -- the mouse this close to where the side was picked still rests (hand tremor)
+
+local FALLBACK = { "topRight", "topLeft", "bottomRight", "bottomLeft", "topCenter", "bottomCenter" }
+local OFFSETS = {
+    BOTTOMLEFT = { 0, 0 }, BOTTOM = { 0.5, 0 }, BOTTOMRIGHT = { 1, 0 },
+    LEFT = { 0, 0.5 }, CENTER = { 0.5, 0.5 }, RIGHT = { 1, 0.5 },
+    TOPLEFT = { 0, 1 }, TOP = { 0.5, 1 }, TOPRIGHT = { 1, 1 },
 }
 
+local function num(v)
+    return type(v) == "number" and v == v and v > -huge and v < huge
+end
+
+-- the rect of a w x h box whose `point` sits at (x, y): left, bottom, right, top
+function Place.RectAt(point, x, y, w, h)
+    local o = OFFSETS[point] or OFFSETS.BOTTOMLEFT
+    local l, b = x - o[1] * w, y - o[2] * h
+    return l, b, l + w, b + h
+end
+
+-- pushed back onto a screen of sw x sh, as the game does with its tooltips
+function Place.Clamp(l, b, r, t, sw, sh)
+    local w, h = r - l, t - b
+    if r > sw then l = sw - w end
+    if l < 0 then l = 0 end
+    if t > sh then b = sh - h end
+    if b < 0 then b = 0 end
+    return l, b, l + w, b + h
+end
+
+function Place.Contains(l, b, r, t, x, y, margin)
+    margin = margin or 0
+    return x >= l - margin and x <= r + margin and y >= b - margin and y <= t + margin
+end
+
+-- two rects { l, b, r, t } share more than `slack` units both ways
+function Place.Overlaps(a, c, slack)
+    slack = slack or 1
+    return min(a[3], c[3]) - max(a[1], c[1]) > slack and min(a[4], c[4]) - max(a[2], c[2]) > slack
+end
+
+local function fitsV(d, y, h, sh)
+    local yy = y + Place.PRESETS[d].cy
+    if d:find("^top") then return yy + h <= sh end
+    return yy - h >= 0
+end
+
+local function fitsH(d, x, width, sw)
+    local xx = x + Place.PRESETS[d].cx
+    if d:find("Right$") then return xx + width <= sw end
+    if d:find("Left$") then return xx - width >= 0 end
+    return xx - width / 2 >= 0 and xx + width / 2 <= sw
+end
+
+-- The side for the chosen direction that has room. `current` (the side taken while the mouse stands still)
+-- stays while it fits; near an edge the tooltip goes above <-> below and right <-> left when that side has
+-- room (2026-11-21: the game pushed it over the mouse at the top bag slots); a centred one moves inward.
+function Place.FitDirection(dir, x, y, w, h, sw, sh, current, minRoom)
+    local P = Place.PRESETS
+    if not P[dir or ""] then return dir end
+    local pickW = max(w, minRoom or Place.MIN_SIDE_ROOM)
+    if current and P[current] and fitsV(current, y, h, sh) and fitsH(current, x, w, sw) then
+        return current
+    end
+    if not fitsV(dir, y, h, sh) and Place.FLIP_V[dir] and fitsV(Place.FLIP_V[dir], y, h, sh) then
+        dir = Place.FLIP_V[dir]
+    end
+    local opposite = Place.FLIP_H[dir]
+    if opposite then
+        if (not fitsH(dir, x, pickW, sw) and fitsH(opposite, x, pickW, sw))
+            or (not fitsH(dir, x, w, sw) and fitsH(opposite, x, w, sw)) then
+            return opposite
+        end
+    elseif not fitsH(dir, x, w, sw) then
+        local side = (dir:find("^top") and "top" or "bottom") .. (x < sw / 2 and "Right" or "Left")
+        if P[side] and fitsH(side, x, w, sw) then return side end
+    end
+    return dir
+end
+
+local function cursorPlan(d, x, y, w, h, sw, sh)
+    local p = Place.PRESETS[d]
+    local px, py = x + p.cx, y + p.cy
+    local l, b, r, t = Place.RectAt(p.cp, px, py, w, h)
+    l, b, r, t = Place.Clamp(l, b, r, t, sw, sh)
+    return { dir = d, point = p.cp, x = px, y = py, l = l, b = b, r = r, t = t }
+end
+
+-- how deep the mouse is inside a rect (0 or less: outside)
+local function depth(plan, x, y)
+    return min(x - plan.l, plan.r - x, y - plan.b, plan.t - y)
+end
+
+-- input: { dir, kept = side taken while the mouse stood still, x, y = mouse, w, h = tooltip size
+--          (nil when unknown), sw, sh = screen, minRoom }
+-- -> { dir, point, x, y [, l, b, r, t = where it ends up] }, or nil for unusable numbers
+function Place.Cursor(input)
+    if type(input) ~= "table" then return nil end
+    local x, y, w, h, sw, sh = input.x, input.y, input.w, input.h, input.sw, input.sh
+    if not (num(x) and num(y) and num(sw) and num(sh)) or sw <= 0 or sh <= 0 then return nil end
+    local dir = Place.PRESETS[input.dir or ""] and input.dir or "topRight"
+    if not (num(w) and num(h)) or w <= 0 or h <= 0 then
+        -- (size not readable: the chosen side as it is)
+        local p = Place.PRESETS[dir]
+        return { dir = dir, point = p.cp, x = x + p.cx, y = y + p.cy }
+    end
+    local d = Place.FitDirection(dir, x, y, w, h, sw, sh, input.kept, input.minRoom)
+    local plan = cursorPlan(d, x, y, w, h, sw, sh)
+    local margin = Place.MOUSE_MARGIN
+    if not Place.Contains(plan.l, plan.b, plan.r, plan.t, x, y, margin) then return plan end
+    -- the screen edge pushed it over the mouse: the first other side that stays off it
+    local tried, best, bestDepth = { [d] = true }, plan, depth(plan, x, y)
+    local order = {}
+    local flipV = Place.FLIP_V[d]
+    if flipV then order[#order + 1] = flipV end
+    if Place.FLIP_H[d] then order[#order + 1] = Place.FLIP_H[d] end
+    if flipV and Place.FLIP_H[flipV] then order[#order + 1] = Place.FLIP_H[flipV] end
+    for _, c in ipairs(FALLBACK) do order[#order + 1] = c end
+    for _, c in ipairs(order) do
+        if not tried[c] then
+            tried[c] = true
+            local other = cursorPlan(c, x, y, w, h, sw, sh)
+            if not Place.Contains(other.l, other.b, other.r, other.t, x, y, margin) then return other end
+            local dd = depth(other, x, y)
+            if dd < bestDepth then best, bestDepth = other, dd end
+        end
+    end
+    -- (as large as the screen: the side that covers the mouse least)
+    return best
+end
+
+-- The comparison tooltips, anchored by the game while the main one was still moving, can end up on top of
+-- each other or of the main one at a screen edge. input: { main, p, s = { l, b, r, t } (s may be nil), sw }
+-- -> nil (they do not overlap), or a list of { who = "p" | "s", point, rel = "main" | "p" | "s", relPoint }
+function Place.Comparisons(input)
+    if type(input) ~= "table" then return nil end
+    local main, p, s, sw = input.main, input.p, input.s, input.sw
+    if type(main) ~= "table" or not num(sw) then return nil end
+    local pName, sName = "p", "s"
+    if type(p) ~= "table" then p, s, pName, sName = s, nil, "s", nil end
+    if type(p) ~= "table" then return nil end
+    local overlap = Place.Overlaps(main, p)
+    if s then overlap = overlap or Place.Overlaps(main, s) or Place.Overlaps(p, s) end
+    if not overlap then return nil end
+    local left, rightRoom = main[1], sw - main[3]
+    local pw, sw2 = p[3] - p[1], s and (s[3] - s[1]) or 0
+    local function attach(list, who, rel, onLeft)
+        list[#list + 1] = { who = who, rel = rel, point = onLeft and "TOPRIGHT" or "TOPLEFT",
+                            relPoint = onLeft and "TOPLEFT" or "TOPRIGHT" }
+    end
+    local out = {}
+    if pw + sw2 <= max(left, rightRoom) then
+        local onLeft = left >= rightRoom
+        local near, far = pName, s and sName or nil
+        if not onLeft and far then near, far = far, near end
+        attach(out, near, "main", onLeft)
+        if far then attach(out, far, near, onLeft) end
+    elseif s and pw <= left and sw2 <= rightRoom then
+        attach(out, pName, "main", true)
+        attach(out, sName, "main", false)
+    elseif s and sw2 <= left and pw <= rightRoom then
+        attach(out, sName, "main", true)
+        attach(out, pName, "main", false)
+    else
+        return nil
+    end
+    return out
+end
+-- (end of the planner)
+
+local AnchorPlacementEngine = ns.AnchorPlacementEngine or {}
+ns.AnchorPlacementEngine = AnchorPlacementEngine
+
+local weak = { __mode = "k" }
+
+TooltipEngine.CURSOR_DIRS = Place.PRESETS
+
+local LEGACY_ANCHOR_MAP = {
+    BOTTOMRIGHT = "topLeft", BOTTOM = "topCenter", BOTTOMLEFT = "topRight",
+    TOPRIGHT = "bottomLeft", TOP = "bottomCenter", TOPLEFT = "bottomRight",
+}
+
+-- the mouse's corner of the tooltip for the setting: point, x offset, y offset, direction
 function TooltipEngine.ResolveCursorParams(anchorCfg)
     local dirKey = anchorCfg and anchorCfg.cursorDir
-    if not CURSOR_PRESETS[dirKey or ""] then
+    if not Place.PRESETS[dirKey or ""] then
         if anchorCfg and anchorCfg.position == "cursorRight" then
             dirKey = "bottomRight"
         else
             dirKey = LEGACY_ANCHOR_MAP[anchorCfg and anchorCfg.cp or ""] or "topRight"
         end
     end
-    local activeCfg = CURSOR_PRESETS[dirKey]
-    return activeCfg.cp, activeCfg.cx, activeCfg.cy, dirKey
+    local preset = Place.PRESETS[dirKey]
+    return preset.cp, preset.cx, preset.cy, dirKey
 end
 
 local CORNER_ANCHOR_MAP = {
-    defaultTopLeft     = "TOPLEFT",
-    defaultBottomLeft  = "BOTTOMLEFT",
-    defaultTopRight    = "TOPRIGHT",
-    defaultBottomRight = "BOTTOMRIGHT",
+    defaultTopLeft = "TOPLEFT", defaultBottomLeft = "BOTTOMLEFT",
+    defaultTopRight = "TOPRIGHT", defaultBottomRight = "BOTTOMRIGHT",
 }
+local CURSOR_MODES = { cursor = true, cursorRight = true }
 
-local cursorDriver = CreateFrame("Frame")
-cursorDriver:Hide()
-local activeCursorTarget = nil
-local lastCursorTarget
-local CURSOR_REFILL_GAP = 0.25
+-- Forbidden frames (nameplate aura buttons) also pass through the default anchor; nothing can be anchored
+-- to them. IsForbidden is the only method that is safe to call on a forbidden frame.
+function AnchorPlacementEngine.isFrameForbidden(frameObj)
+    if frameObj == nil then return false end
+    if Kit.IsSecret(frameObj) or type(frameObj) ~= "table" then return true end
+    local f = frameObj.IsForbidden
+    if type(f) ~= "function" then return false end
+    local ok, forbidden = pcall(f, frameObj)
+    return not ok or Kit.IsSecret(forbidden) or forbidden == true
+end
+local isForbidden = AnchorPlacementEngine.isFrameForbidden
 
--- Near a screen edge the tooltip did not fit on the chosen side; the game then pushed it back onto the screen,
--- over the mouse and the thing pointed at (bag slots at the top of the screen, 2026-11-21). It goes to the other
--- side (above <-> below, right <-> left) when that side has room.
-local FLIP_V = { topLeft = "bottomLeft", topCenter = "bottomCenter", topRight = "bottomRight",
-                 bottomLeft = "topLeft", bottomCenter = "topCenter", bottomRight = "topRight" }
-local FLIP_H = { topLeft = "topRight", topRight = "topLeft", bottomLeft = "bottomRight", bottomRight = "bottomLeft" }
+local function generalCfg()
+    local db = TooltipEngine.db
+    return type(db) == "table" and type(db.general) == "table" and db.general or nil
+end
 
--- current: the side taken for this tooltip while the mouse has not moved; it stays as long as it fits.
--- A tooltip that changed size in its first frames (lines arriving late) jumped from one side of the
--- mouse to the other and back (2026-11-23 dev check: 381 px with the mouse still, 98 times).
--- A new tooltip is often drawn narrow and widens a moment later (lines arriving late); placed beside the
--- mouse by its first width it then no longer fitted and jumped to the other side (2026-11-23 dev check:
--- 268 px). The side for a new placement is picked for at least this width (UI units).
-local MIN_SIDE_ROOM = 340
-local function fittingDirection(dir, tipFrame, posX, posY, effScale, current)
-    if not CURSOR_PRESETS[dir or ""] then return dir end
+local function shownTip(frame)
+    local ok, v = pcall(frame.IsShown, frame)
+    return ok and Kit.Bool(v) == true
+end
+
+local function ownerOf(tipFrame)
+    if type(tipFrame.GetOwner) ~= "function" then return nil end
+    local ok, owner = pcall(tipFrame.GetOwner, tipFrame)
+    if not ok or Kit.IsSecret(owner) then return nil end
+    return owner
+end
+
+local function isWorldOwner(owner)
+    return owner == nil or owner == UIParent or owner == _G.WorldFrame
+end
+
+-----------------------------------------------------------------------------
+-- Measuring (everything in the tooltip's own units; a size that reads back secret: the last one known)
+-----------------------------------------------------------------------------
+local lastSize = setmetatable({}, weak)
+
+local function scaleOf(frame)
+    local ok, s = pcall(frame.GetEffectiveScale, frame)
+    s = ok and Kit.Num(s) or nil
+    if not s or s <= 0 then return 1 end
+    return s
+end
+
+local function screenFor(tipFrame)
+    local okW, w = pcall(UIParent.GetWidth, UIParent)
+    local okH, h = pcall(UIParent.GetHeight, UIParent)
+    w, h = okW and Kit.Num(w) or nil, okH and Kit.Num(h) or nil
+    if not w or not h then return nil end
+    local k = scaleOf(UIParent) / scaleOf(tipFrame)
+    return w * k, h * k
+end
+
+local function cursorFor(tipFrame)
+    if type(GetCursorPosition) ~= "function" then return nil end
+    local x, y = GetCursorPosition()
+    x, y = Kit.Num(x), Kit.Num(y)
+    if not x or not y then return nil end
+    local s = scaleOf(tipFrame)
+    return x / s, y / s
+end
+
+local function sizeOf(tipFrame)
     local okW, w = pcall(tipFrame.GetWidth, tipFrame)
     local okH, h = pcall(tipFrame.GetHeight, tipFrame)
-    if not okW or not okH or PlatformBridge.issecret(w) or PlatformBridge.issecret(h)
-        or type(w) ~= "number" or type(h) ~= "number" then
-        return dir
+    w, h = okW and Kit.Num(w) or nil, okH and Kit.Num(h) or nil
+    if w and h and w > 0 and h > 0 then
+        lastSize[tipFrame] = { w, h }
+        return w, h
     end
-    local uiScale = UIParent:GetEffectiveScale()
-    local screenW, screenH = UIParent:GetWidth() * uiScale, UIParent:GetHeight() * uiScale
-    -- (a kept side is checked by the real width; a new pick by at least MIN_SIDE_ROOM)
-    local pickW = math.max(w, MIN_SIDE_ROOM)
-    w, h = w * effScale, h * effScale                      -- all in screen pixels, like the cursor
-    pickW = pickW * effScale
-    local function fitsV(d)
-        local y = posY + CURSOR_PRESETS[d].cy * effScale
-        if d:find("^top") then return y + h <= screenH end
-        return y - h >= 0
-    end
-    local function fitsH(d, width)
-        width = width or w
-        local x = posX + CURSOR_PRESETS[d].cx * effScale
-        if d:find("Right$") then return x + width <= screenW end
-        if d:find("Left$") then return x - width >= 0 end
-        return x - width / 2 >= 0 and x + width / 2 <= screenW
-    end
-    if current and CURSOR_PRESETS[current] and fitsV(current) and fitsH(current) then
-        return current
-    end
-    if not fitsV(dir) and FLIP_V[dir] and fitsV(FLIP_V[dir]) then dir = FLIP_V[dir] end
-    local opposite = FLIP_H[dir]
-    if opposite then
-        if (not fitsH(dir, pickW) and fitsH(opposite, pickW)) or (not fitsH(dir) and fitsH(opposite)) then
-            return opposite
-        end
-    elseif not fitsH(dir) then
-        -- A centred tooltip near an edge can fit on the inward side of the cursor.
-        local side = (dir:find("^top") and "top" or "bottom") .. (posX < screenW / 2 and "Right" or "Left")
-        if CURSOR_PRESETS[side] and fitsH(side) then return side end
-    end
-    return dir
+    local last = lastSize[tipFrame]
+    if last then return last[1], last[2] end
+    return nil, nil
 end
+
+-- a frame's rect in another frame's units: { left, bottom, right, top }
+local function rectIn(frame, ref)
+    if type(frame) ~= "table" or type(frame.GetRect) ~= "function" then return nil end
+    local ok, l, b, w, h = pcall(frame.GetRect, frame)
+    l, b, w, h = ok and Kit.Num(l), ok and Kit.Num(b), ok and Kit.Num(w), ok and Kit.Num(h)
+    if not (l and b and w and h) or w <= 0 or h <= 0 then return nil end
+    local k = scaleOf(frame) / scaleOf(ref)
+    return { l * k, b * k, (l + w) * k, (b + h) * k }
+end
+AnchorPlacementEngine.rectIn = rectIn
+
+-----------------------------------------------------------------------------
+-- Writing points: only when they differ from what is there
+-----------------------------------------------------------------------------
+local applied = setmetatable({}, weak)    -- tooltip -> { point, rel, relPoint, x, y } we wrote
+
+local function pointIntact(tipFrame, a)
+    local okN, n = pcall(tipFrame.GetNumPoints, tipFrame)
+    if not okN or Kit.Num(n) ~= 1 then return false end
+    local ok, p, rel, rp, x, y = pcall(tipFrame.GetPoint, tipFrame, 1)
+    if not ok or Kit.IsSecret(p) or Kit.IsSecret(rel) or Kit.IsSecret(rp) then return false end
+    x, y = Kit.Num(x), Kit.Num(y)
+    return p == a.point and rel == a.rel and rp == a.relPoint and x ~= nil and y ~= nil
+        and abs(x - a.x) <= 0.5 and abs(y - a.y) <= 0.5
+end
+
+function AnchorPlacementEngine.setPoint(tipFrame, point, rel, relPoint, x, y)
+    local a = applied[tipFrame]
+    if a and a.point == point and a.rel == rel and a.relPoint == relPoint and abs(a.x - x) <= 0.5
+        and abs(a.y - y) <= 0.5 and pointIntact(tipFrame, a) then
+        return false
+    end
+    tipFrame:ClearAllPoints()
+    tipFrame:SetPoint(point, rel, relPoint, x, y)
+    applied[tipFrame] = { point = point, rel = rel, relPoint = relPoint, x = x, y = y }
+    return true
+end
+
+-----------------------------------------------------------------------------
+-- Kept transparent: in combat (setting), the mouse left the window, fade-out off
+-----------------------------------------------------------------------------
+local gates = setmetatable({}, weak)       -- tooltip -> { combat = true, left = owner, fade = true }
+local gateHooked = setmetatable({}, weak)
+
+local function gated(tipFrame)
+    local g = gates[tipFrame]
+    return g ~= nil and next(g) ~= nil
+end
+
+-- 0 while a tooltip is kept transparent for one of these reasons (the show delay asks too)
+function TooltipEngine.GateAlpha(tipFrame)
+    if gated(tipFrame) then return 0 end
+    return 1
+end
+
+local function setAlphaIfNeeded(tipFrame, want)
+    local ok, cur = pcall(tipFrame.GetAlpha, tipFrame)
+    if not ok or Kit.IsSecret(cur) or cur ~= want then pcall(tipFrame.SetAlpha, tipFrame, want) end
+end
+
+-- The game's own fade (a world unit or object the mouse left) sets the tooltip's alpha again every frame after
+-- the scripts ran, so an alpha of 0 from here did not hold (2026-12-04 user video: it still faded for about half
+-- a second). While a tooltip is kept transparent and its alpha was set again by someone else, what it shows (its
+-- textures, lines and child frames) goes to alpha 0; each gets its own alpha back when the reasons end.
+local emptied = setmetatable({}, weak)     -- tooltip -> { [region or child frame] = its alpha before }
+
+local function emptyContent(tipFrame)
+    local saved = emptied[tipFrame]
+    if not saved then
+        saved = setmetatable({}, weak)
+        emptied[tipFrame] = saved
+    end
+    local function zero(...)
+        for i = 1, select("#", ...) do
+            local obj = select(i, ...)
+            if type(obj) == "table" and type(obj.SetAlpha) == "function" then
+                local ok, a = pcall(obj.GetAlpha, obj)
+                if ok and not Kit.IsSecret(a) and a ~= 0 then
+                    if saved[obj] == nil then saved[obj] = a end
+                    pcall(obj.SetAlpha, obj, 0)
+                end
+            end
+        end
+    end
+    if type(tipFrame.GetRegions) == "function" then zero(tipFrame:GetRegions()) end
+    if type(tipFrame.GetChildren) == "function" then zero(tipFrame:GetChildren()) end
+    -- (our card's gloss is a gradient: alpha 0 leaves it drawn, so it is hidden)
+    local cards = ns.CardThemeRenderer
+    if cards and cards.holdGloss then cards.holdGloss(tipFrame, true) end
+end
+
+local function restoreContent(tipFrame)
+    local saved = emptied[tipFrame]
+    if not saved then return end
+    emptied[tipFrame] = nil
+    local cards = ns.CardThemeRenderer
+    if cards and cards.holdGloss then cards.holdGloss(tipFrame, false) end
+    for obj, a in pairs(saved) do
+        -- (one set again by its own code meanwhile keeps that)
+        local ok, cur = pcall(obj.GetAlpha, obj)
+        if ok and not Kit.IsSecret(cur) and cur == 0 then pcall(obj.SetAlpha, obj, a) end
+    end
+end
+
+local function applyGateAlpha(tipFrame)
+    local want = gated(tipFrame) and 0 or 1
+    if want == 1 then restoreContent(tipFrame) end
+    if want == 1 and TooltipEngine.IsTooltipWaiting and TooltipEngine.IsTooltipWaiting(tipFrame) then want = 0 end
+    setAlphaIfNeeded(tipFrame, want)
+end
+
+local function keepTransparent(self)
+    if gated(self) then
+        setAlphaIfNeeded(self, 0)
+    elseif emptied[self] then
+        restoreContent(self)
+    end
+end
+
+-- each frame: an alpha that is not 0 again was set by someone else since the last frame (the game's fade)
+local function keepTransparentEachFrame(self)
+    if not gated(self) then return end
+    local ok, cur = pcall(self.GetAlpha, self)
+    if ok and not Kit.IsSecret(cur) and cur == 0 then return end
+    pcall(self.SetAlpha, self, 0)
+    emptyContent(self)
+end
+
+local function hookGate(tipFrame)
+    if gateHooked[tipFrame] then return end
+    gateHooked[tipFrame] = true
+    -- the game shows a tooltip at full alpha, and its fade sets the alpha every frame: ours goes after
+    for _, method in ipairs({ "Show", "SetShown" }) do
+        if type(tipFrame[method]) == "function" then pcall(hooksecurefunc, tipFrame, method, keepTransparent) end
+    end
+    if type(tipFrame.HookScript) == "function" then
+        pcall(tipFrame.HookScript, tipFrame, "OnShow", keepTransparent)
+        pcall(tipFrame.HookScript, tipFrame, "OnUpdate", keepTransparentEachFrame)
+        pcall(tipFrame.HookScript, tipFrame, "OnHide", function(self)
+            if gates[self] or emptied[self] then
+                gates[self] = nil
+                applyGateAlpha(self)
+            end
+        end)
+    end
+end
+
+function AnchorPlacementEngine.setGate(tipFrame, name, value)
+    if type(tipFrame) ~= "table" or isForbidden(tipFrame) then return end
+    local g = gates[tipFrame]
+    if value ~= nil and value ~= false then
+        hookGate(tipFrame)
+        if not g then
+            g = {}
+            gates[tipFrame] = g
+        end
+        g[name] = value
+    elseif g then
+        g[name] = nil
+        if next(g) == nil then gates[tipFrame] = nil end
+    else
+        return
+    end
+    applyGateAlpha(tipFrame)
+end
+
+-- a new owner (a new thing is shown): the reasons of the last one end; a button that only redraws its own
+-- tooltip (same owner) stays transparent after the mouse left the window
+function AnchorPlacementEngine.onNewOwner(tipFrame, owner)
+    local g = gates[tipFrame]
+    if not g then return end
+    g.fade, g.combat = nil, nil
+    if g.left ~= nil and (isWorldOwner(owner) or g.left ~= owner) then g.left = nil end
+    if next(g) == nil then gates[tipFrame] = nil end
+    applyGateAlpha(tipFrame)
+end
+
+function AnchorPlacementEngine.gateReasons(tipFrame)
+    local out = {}
+    for k in pairs(gates[tipFrame] or {}) do out[#out + 1] = k end
+    table.sort(out)
+    return out
+end
+
+-----------------------------------------------------------------------------
+-- Following the mouse
+-----------------------------------------------------------------------------
+local cursorDriver = CreateFrame("Frame")
+cursorDriver:Hide()
+local activeCursorTarget, lastCursorTarget = nil, nil
+local CURSOR_REFILL_GAP = 0.25     -- a target given up less than this ago (a refill) is taken again: same side
 
 function AnchorPlacementEngine.refreshCursorTooltipPosition()
-    if not activeCursorTarget then return end
-    local tipFrame = activeCursorTarget.tip
-    local posX, posY = GetCursorPosition()
-    local effScale = tipFrame:GetEffectiveScale()
-    local pointCount = PlatformBridge.nosecret(tipFrame:GetNumPoints())
-    local hasExtraPoints = type(pointCount) == "number" and pointCount > 1
-    -- An extra Blizzard anchor can stretch the frame to the default tooltip container.
-    -- Remove it before measuring the width for the cursor direction.
-    if hasExtraPoints then tipFrame:ClearAllPoints() end
-    local stillMouse = activeCursorTarget.lastX == posX and activeCursorTarget.lastY == posY
-        and activeCursorTarget.lastScale == effScale
-    local dir = fittingDirection(activeCursorTarget.dir, tipFrame, posX, posY, effScale,
-        stillMouse and activeCursorTarget.curDir or nil)
-    local preset = CURSOR_PRESETS[dir or ""]
-    local point = preset and preset.cp or activeCursorTarget.point
-    local dx = preset and preset.cx or activeCursorTarget.dx
-    local dy = preset and preset.cy or activeCursorTarget.dy
-    local x, y = posX / effScale + dx, posY / effScale + dy
-    if pointCount == 1 and stillMouse and activeCursorTarget.curDir == dir then
-        -- the mouse did not move: only when something else re-anchored the tooltip (the game's own refresh of a
-        -- button's tooltip) is it put back, so it never jumps between that place and the mouse
-        local okP, curPoint, relFrame, relPoint, curX, curY = pcall(tipFrame.GetPoint, tipFrame, 1)
-        if okP and not PlatformBridge.issecret(curPoint) and not PlatformBridge.issecret(relFrame)
-            and not PlatformBridge.issecret(relPoint) and not PlatformBridge.issecret(curX) and not PlatformBridge.issecret(curY)
-            and curPoint == point and relFrame == UIParent and relPoint == "BOTTOMLEFT"
-            and type(curX) == "number" and type(curY) == "number"
-            and math.abs(curX - x) <= 0.5 / effScale and math.abs(curY - y) <= 0.5 / effScale then
-            return
-        end
+    local target = activeCursorTarget
+    if not target then return end
+    local tipFrame = target.tip
+    -- an extra anchor of the game's stretches the tooltip (~1340 px, 2026-12-01): gone before measuring
+    local okN, n = pcall(tipFrame.GetNumPoints, tipFrame)
+    n = okN and Kit.Num(n) or nil
+    if n and n > 1 then
+        tipFrame:ClearAllPoints()
+        applied[tipFrame] = nil
     end
-    activeCursorTarget.lastX, activeCursorTarget.lastY, activeCursorTarget.lastScale = posX, posY, effScale
-    activeCursorTarget.curDir = dir
-    if not hasExtraPoints then tipFrame:ClearAllPoints() end
-    tipFrame:SetPoint(point, UIParent, "BOTTOMLEFT", x, y)
-end
-
-local function screenRect(tipFrame)
-    local left, bottom, width, height = tipFrame:GetRect()
-    left, bottom = PlatformBridge.nosecret(left), PlatformBridge.nosecret(bottom)
-    width, height = PlatformBridge.nosecret(width), PlatformBridge.nosecret(height)
-    local scale = PlatformBridge.nosecret(tipFrame:GetEffectiveScale())
-    if not left or not bottom or not width or not height or not scale or width <= 0 or height <= 0 then return end
-    return left * scale, bottom * scale, (left + width) * scale, (bottom + height) * scale
-end
-
-local function shownComparison(comparison, mainTip)
-    return comparison and not AnchorPlacementEngine.isFrameForbidden(comparison)
-        and PlatformBridge.nosecret(comparison:IsShown())
-        and PlatformBridge.nosecret(comparison:GetOwner()) == mainTip
-end
-
-local function rectsOverlap(left, bottom, right, top, otherLeft, otherBottom, otherRight, otherTop)
-    -- Subpixel offsets at touching edges do not need another layout pass.
-    return math.min(right, otherRight) - math.max(left, otherLeft) > 1
-        and math.min(top, otherTop) - math.max(bottom, otherBottom) > 1
-end
-
-local function attachComparisonToSide(comparison, neighbor, left)
-    local point = left and "TOPRIGHT" or "TOPLEFT"
-    local relativePoint = left and "TOPLEFT" or "TOPRIGHT"
-    comparison:ClearAllPoints()
-    comparison:SetPoint(point, neighbor, relativePoint, 0, 0)
-end
-
--- The game can anchor the comparison tooltips while the main tooltip is
--- still being placed. Clamping then leaves two boxes on top of each other.
--- Arrange the already populated boxes using the main tooltip's final bounds.
-local function repairComparisonOverlap(mainTip)
-    local comparisons = mainTip.shoppingTooltips
-    if type(comparisons) ~= "table" or PlatformBridge.issecret(comparisons) then return end
-    local primary, secondary = comparisons[1], comparisons[2]
-    if not shownComparison(primary, mainTip) then primary = nil end
-    if not shownComparison(secondary, mainTip) then secondary = nil end
-    if not primary then primary, secondary = secondary, nil end
-    if not primary then return end
-
-    local left, bottom, right, top = screenRect(mainTip)
-    local pLeft, pBottom, pRight, pTop = screenRect(primary)
-    if not left or not pLeft then return end
-    local overlap = rectsOverlap(left, bottom, right, top, pLeft, pBottom, pRight, pTop)
-    local primaryWidth, secondaryWidth = pRight - pLeft, 0
-    if secondary then
-        local sLeft, sBottom, sRight, sTop = screenRect(secondary)
-        if not sLeft then return end
-        secondaryWidth = sRight - sLeft
-        overlap = overlap or rectsOverlap(left, bottom, right, top, sLeft, sBottom, sRight, sTop)
-            or rectsOverlap(pLeft, pBottom, pRight, pTop, sLeft, sBottom, sRight, sTop)
+    local x, y = cursorFor(tipFrame)
+    local sw, sh = screenFor(tipFrame)
+    if not x or not sw then return end
+    local w, h = sizeOf(tipFrame)
+    local still = target.lastX == x and target.lastY == y
+    if still and target.lastW == w and target.lastH == h and applied[tipFrame] and pointIntact(tipFrame, applied[tipFrame]) then
+        return
     end
-    if not overlap then return end
-
-    local rightRoom = UIParent:GetWidth() * UIParent:GetEffectiveScale() - right
-    local totalWidth = primaryWidth + secondaryWidth
-    local onLeft = left >= rightRoom
-    if totalWidth <= math.max(left, rightRoom) then
-        local near, far = primary, secondary
-        if not onLeft and far then near, far = far, near end
-        attachComparisonToSide(near, mainTip, onLeft)
-        if far then attachComparisonToSide(far, near, onLeft) end
-    elseif secondary and primaryWidth <= left and secondaryWidth <= rightRoom then
-        attachComparisonToSide(primary, mainTip, true)
-        attachComparisonToSide(secondary, mainTip, false)
-    elseif secondary and secondaryWidth <= left and primaryWidth <= rightRoom then
-        attachComparisonToSide(secondary, mainTip, true)
-        attachComparisonToSide(primary, mainTip, false)
-    end
+    -- the mouse rests: the side taken stays while it fits (rows arriving made it jump, 11-23). A few pixels from
+    -- where the side was picked still count as resting (2026-12-05 dev check: a Bags slot tooltip jumped 278 px to
+    -- the other side when the resting mouse moved a pixel - the side was picked again from the chosen direction).
+    local rests = target.pickX ~= nil and abs(x - target.pickX) <= Place.REST_PX
+        and abs(y - target.pickY) <= Place.REST_PX
+    local plan = Place.Cursor({ dir = target.dir, kept = rests and target.curDir or nil, x = x, y = y,
+                                w = w, h = h, sw = sw, sh = sh })
+    if not plan then return end
+    if not rests then target.pickX, target.pickY = x, y end
+    target.lastX, target.lastY, target.lastW, target.lastH = x, y, w, h
+    local turned = target.curDir ~= nil and target.curDir ~= plan.dir
+    target.curDir = plan.dir
+    AnchorPlacementEngine.setPoint(tipFrame, plan.point, UIParent, "BOTTOMLEFT", plan.x, plan.y)
+    if turned then AnchorPlacementEngine.repairComparisons(tipFrame) end
 end
 
 cursorDriver:SetScript("OnUpdate", function()
-    if not activeCursorTarget or not activeCursorTarget.tip:IsShown() then
+    local target = activeCursorTarget
+    if not target or not shownTip(target.tip) then
         AnchorPlacementEngine.releaseCursorTracking()
-        cursorDriver:Hide()
         return
     end
     AnchorPlacementEngine.refreshCursorTooltipPosition()
-    local target = activeCursorTarget
-    if target and target.checkComparisonOverlap then repairComparisonOverlap(target.tip) end
 end)
 
 function AnchorPlacementEngine.releaseCursorTracking(tipFrame)
@@ -241,14 +604,17 @@ function AnchorPlacementEngine.releaseCursorTracking(tipFrame)
     end
 end
 
-local internalOwnerLock = false
+-- true while this tooltip follows the mouse (developer check)
+function AnchorPlacementEngine.isFollowing(tipFrame)
+    return activeCursorTarget ~= nil and activeCursorTarget.tip == tipFrame
+end
 
 local function trackCursorTooltip(tipFrame, ownerFrame, anchorCfg)
-    local point, dx, dy, dir = TooltipEngine.ResolveCursorParams(anchorCfg)
+    local _, _, _, dir = TooltipEngine.ResolveCursorParams(anchorCfg)
     local target = activeCursorTarget or lastCursorTarget
     if not target or target.tip ~= tipFrame or target.owner ~= ownerFrame or target.dir ~= dir
         or (target.releasedAt and GetTime() - target.releasedAt > CURSOR_REFILL_GAP) then
-        target = { tip = tipFrame, owner = ownerFrame, point = point, dx = dx, dy = dy, dir = dir }
+        target = { tip = tipFrame, owner = ownerFrame, dir = dir }
     end
     target.releasedAt = nil
     activeCursorTarget, lastCursorTarget = target, nil
@@ -256,179 +622,227 @@ local function trackCursorTooltip(tipFrame, ownerFrame, anchorCfg)
     cursorDriver:Show()
 end
 
+local internalOwnerLock = false
+
+-- how: "none" (already ANCHOR_NONE: the game's default anchor), "type" (inside the SetOwner hook: only the
+-- anchor type, so the game does not put it back beside the owner), "owner" (an addon's own tooltip frame)
+function AnchorPlacementEngine.bindTooltipToCursor(tipFrame, ownerFrame, anchorCfg, how)
+    if how == "owner" then
+        internalOwnerLock = true
+        local ok = pcall(tipFrame.SetOwner, tipFrame, ownerFrame or UIParent, "ANCHOR_NONE")
+        internalOwnerLock = false
+        if not ok then return false end
+    elseif how == "type" and type(tipFrame.SetAnchorType) == "function" then
+        pcall(tipFrame.SetAnchorType, tipFrame, "ANCHOR_NONE")
+    end
+    trackCursorTooltip(tipFrame, ownerFrame, anchorCfg)
+    return true
+end
+
+-- the follow setting when it applies to this tooltip now (nil otherwise); anyTip: an addon's own tooltip
+-- frame (EzWoW_Tooltip.FollowCursor), else only the game's GameTooltip
+local function cursorSettingFor(tipFrame, ownerFrame, anyTip)
+    if (tipFrame ~= GameTooltip and not anyTip) or type(tipFrame) ~= "table" then return nil end
+    local g = generalCfg()
+    local cfg = g and g.anchor
+    if type(cfg) ~= "table" or not CURSOR_MODES[cfg.position] then return nil end
+    if cfg.returnInCombat and Kit.InCombat() then return nil end
+    if type(IsUsingGamepad) == "function" and IsUsingGamepad() then return nil end
+    if isForbidden(tipFrame) or isForbidden(ownerFrame) then return nil end
+    return cfg
+end
+
 -- The EzWoW addons' own buttons, bag slots, map marks and windows put their tooltip next to the icon
--- (GameTooltip:SetOwner(self, "ANCHOR_RIGHT") and the like), which passed by the placement rule above
--- (only the game's default anchor goes through it). When the player chose a tooltip that follows the
--- mouse, those tooltips follow it too (2026-11-21). Owners that place the tooltip themselves
--- (ANCHOR_NONE) or already use the cursor are left alone, and so is the gamepad (its cursor jumps).
-local CURSOR_MODES = { cursor = true, cursorRight = true }
+-- (SetOwner(self, "ANCHOR_RIGHT") and the like); with "follow the mouse" they follow it too (2026-11-21).
+-- Which addon owns a frame does not change: asked once per owner frame (the call stack is costly).
+local ezwowOwner = setmetatable({}, weak)
 local function calledByEzWoW()
     if type(debugstack) ~= "function" then return false end
     local ok, stack = pcall(debugstack, 2, 10, 0)
     if not ok or type(stack) ~= "string" then return false end
     for line in stack:gmatch("[^\n]+") do
-        -- this file's own frames (the hook and its helpers) are on the stack too
+        -- (this file's own frames are on the stack too)
         if line:find("AddOns[\\/]EzWoW%-") and not line:find("AnchorPosition%.lua") then return true end
     end
     return false
 end
--- the cursor setting, when it applies to this tooltip now (nil otherwise); anyTip: an EzWoW addon's own
--- tooltip frame asked through TooltipEngine.FollowCursor (else only the game's GameTooltip)
-local function cursorSettingFor(tipFrame, ownerFrame, anyTip)
-    if (tipFrame ~= GameTooltip and not anyTip) or type(tipFrame) ~= "table" or not TooltipEngine.db then return nil end
-    local cfg = TooltipEngine.db.general and TooltipEngine.db.general.anchor
-    if type(cfg) ~= "table" or not CURSOR_MODES[cfg.position] then return nil end
-    if cfg.returnInCombat and InCombatLockdown() then return nil end
-    if type(IsUsingGamepad) == "function" and IsUsingGamepad() then return nil end
-    if AnchorPlacementEngine.isFrameForbidden(tipFrame) or AnchorPlacementEngine.isFrameForbidden(ownerFrame) then
-        return nil
+
+local function isEzWoWOwner(ownerFrame)
+    if isWorldOwner(ownerFrame) or type(ownerFrame) ~= "table" then return calledByEzWoW() end
+    local known = ezwowOwner[ownerFrame]
+    if known == nil then
+        known = calledByEzWoW()
+        ezwowOwner[ownerFrame] = known
     end
-    return cfg
+    return known
 end
 
 function AnchorPlacementEngine.followCursorForEzWoW(tipFrame, ownerFrame, anchorType)
-    -- ANCHOR_NONE: the caller places the tooltip itself (or it is a hidden scanning tooltip). The game's own
-    -- cursor anchors (ANCHOR_CURSOR...) are taken over too, so every EzWoW tooltip uses the chosen direction.
-    if anchorType == nil or anchorType == "ANCHOR_NONE" or PlatformBridge.issecret(anchorType) then
-        return false
-    end
+    -- ANCHOR_NONE: the caller places the tooltip itself (or it is a hidden scanning tooltip); the game's own
+    -- cursor anchors (ANCHOR_CURSOR...) are taken over too
+    if anchorType == nil or Kit.IsSecret(anchorType) or anchorType == "ANCHOR_NONE" then return false end
     local cfg = cursorSettingFor(tipFrame, ownerFrame)
-    if not cfg or not calledByEzWoW() then return false end
-    return AnchorPlacementEngine.bindTooltipToCursor(tipFrame, ownerFrame, cfg)
+    if not cfg or not isEzWoWOwner(ownerFrame) then return false end
+    return AnchorPlacementEngine.bindTooltipToCursor(tipFrame, ownerFrame, cfg, "type")
 end
 
--- For the EzWoW addons' own tooltip frames (not GameTooltip): EzWoW_Tooltip.FollowCursor(tip, owner) owns the
--- tooltip and keeps it at the mouse in the chosen direction when the setting follows the mouse; returns false
--- otherwise (the caller then uses its own anchor).
+-- For the EzWoW addons' own tooltip frames (not GameTooltip): owns the tooltip with ANCHOR_NONE and keeps
+-- it at the mouse when the setting follows the mouse; false otherwise (the caller anchors it itself).
 function TooltipEngine.FollowCursor(tipFrame, ownerFrame)
     local cfg = cursorSettingFor(tipFrame, ownerFrame, true)
     if not cfg then return false end
-    return AnchorPlacementEngine.bindTooltipToCursor(tipFrame, ownerFrame, cfg)
+    return AnchorPlacementEngine.bindTooltipToCursor(tipFrame, ownerFrame, cfg, "owner")
 end
 
--- SetOwner starts tracking before an item tooltip has its new dimensions.
--- The bar calls this after filling it, before the next frame is drawn.
+-- SetOwner starts the follow before an item tooltip has its size; the bar calls this after filling it (the
+-- comparison tooltips it just got are placed beside it too)
 function TooltipEngine.RefreshCursorPlacement(tipFrame, ownerFrame)
     local target = activeCursorTarget
     if target and target.tip == tipFrame and target.owner == ownerFrame then
         AnchorPlacementEngine.refreshCursorTooltipPosition()
-        target.checkComparisonOverlap = true
-        repairComparisonOverlap(tipFrame)
     end
+    AnchorPlacementEngine.repairComparisons(tipFrame)
 end
 
--- EzWoW - Bags' item slots use the game's bag button template: the game places the tooltip beside the slot
--- (ContainerFrameItemButton_CalculateItemTooltipAnchors, on mouse-over and on every tooltip refresh) from its
--- own code, so no EzWoW file is on the stack. Those slots (named EzWoWBagsSlot#) follow the cursor too. The
--- tooltip is already filled here, so only its points move (no SetOwner, which would clear it).
+-- EzWoW - Bags' item slots use the game's bag button template: the game places their tooltip beside the
+-- slot (ContainerFrameItemButton_CalculateItemTooltipAnchors, also on every refresh) from its own code. Those
+-- slots follow the mouse too; the tooltip is filled already, so only the anchor type and points change.
 function AnchorPlacementEngine.followCursorKeepContent(tipFrame, ownerFrame)
     local cfg = cursorSettingFor(tipFrame, ownerFrame)
     if not cfg then return false end
-    -- the game's code also set an anchor type (ANCHOR_LEFT / RIGHT of the slot): the tooltip goes back to it
-    -- whenever its content is laid out again, so the tooltip jumped between the slot and the mouse (seen in a
-    -- recording 2026-11-21). Without an anchor type our points stay.
-    if type(tipFrame.SetAnchorType) == "function" then pcall(tipFrame.SetAnchorType, tipFrame, "ANCHOR_NONE") end
-    trackCursorTooltip(tipFrame, ownerFrame, cfg)
-    return true
+    return AnchorPlacementEngine.bindTooltipToCursor(tipFrame, ownerFrame, cfg, "type")
 end
 if type(ContainerFrameItemButton_CalculateItemTooltipAnchors) == "function" then
     hooksecurefunc("ContainerFrameItemButton_CalculateItemTooltipAnchors", function(button, tipFrame)
-        if AnchorPlacementEngine.isFrameForbidden(button) then return end
+        if isForbidden(button) or tipFrame ~= GameTooltip then return end
         local ok, name = pcall(button.GetName, button)
-        if not ok or type(name) ~= "string" or PlatformBridge.issecret(name) or not name:find("^EzWoWBagsSlot") then return end
+        name = ok and Kit.Str(name) or nil
+        if not name or not name:find("^EzWoWBagsSlot") then return end
         AnchorPlacementEngine.followCursorKeepContent(tipFrame, button)
     end)
 end
 
-EventDispatcher:attachTrigger("tooltip:hide", function(_, tipFrame)
-    AnchorPlacementEngine.releaseCursorTracking(tipFrame)
-end)
-
-function AnchorPlacementEngine.bindTooltipToCursor(tipFrame, ownerFrame, anchorCfg)
-    internalOwnerLock = true
-    local ok = pcall(tipFrame.SetOwner, tipFrame, ownerFrame or UIParent, "ANCHOR_NONE")
-    internalOwnerLock = false
-    if not ok then return false end
-    trackCursorTooltip(tipFrame, ownerFrame, anchorCfg)
-    return true
+-----------------------------------------------------------------------------
+-- The comparison tooltips: placed again from the main tooltip's final place when they overlap
+-----------------------------------------------------------------------------
+local function ownedBy(c, mainTip)
+    return c and not isForbidden(c) and shownTip(c) and ownerOf(c) == mainTip
 end
 
+function AnchorPlacementEngine.repairComparisons(mainTip)
+    if type(mainTip) ~= "table" or isForbidden(mainTip) then return end
+    local p, s
+    local okList, list = pcall(function() return mainTip.shoppingTooltips end)
+    if okList and type(list) == "table" and not Kit.IsSecret(list) then p, s = list[1], list[2] end
+    if not ownedBy(p, mainTip) then p = nil end
+    if not ownedBy(s, mainTip) then s = nil end
+    if not p and not s then return end
+    local main = rectIn(mainTip, UIParent)
+    local pr, sr = p and rectIn(p, UIParent), s and rectIn(s, UIParent)
+    local okW, sw = pcall(UIParent.GetWidth, UIParent)
+    sw = okW and Kit.Num(sw) or nil
+    if not main or not sw or (p and not pr) or (s and not sr) then return end
+    local plan = Place.Comparisons({ main = main, p = pr, s = sr, sw = sw })
+    if not plan then return end
+    local frames = { main = mainTip, p = p, s = s }
+    for _, step in ipairs(plan) do
+        local f, rel = frames[step.who], frames[step.rel]
+        if f and rel then
+            f:ClearAllPoints()
+            f:SetPoint(step.point, rel, step.relPoint, 0, 0)
+        end
+    end
+end
+
+-- the game's comparison manager says when it anchored them (and once more next frame, after their layout)
+local repairNext = setmetatable({}, weak)
+function AnchorPlacementEngine.flushComparisons()
+    local list = repairNext
+    repairNext = setmetatable({}, weak)
+    for tipFrame in pairs(list) do AnchorPlacementEngine.repairComparisons(tipFrame) end
+end
+do
+    local manager = _G.TooltipComparisonManager
+    if type(manager) == "table" and type(manager.AnchorShoppingTooltips) == "function" then
+        hooksecurefunc(manager, "AnchorShoppingTooltips", function(self)
+            local ok, mainTip = pcall(function() return self.tooltip end)
+            if not ok or type(mainTip) ~= "table" or Kit.IsSecret(mainTip) then mainTip = GameTooltip end
+            AnchorPlacementEngine.repairComparisons(mainTip)
+            repairNext[mainTip] = true
+            Kit.Defer("EzWoW-Tooltip:compare", AnchorPlacementEngine.flushComparisons)
+        end)
+    end
+end
+
+-----------------------------------------------------------------------------
+-- The game's default anchor (world units and objects, the game's buttons and frames)
+-----------------------------------------------------------------------------
 function AnchorPlacementEngine.commitStaticPlacement(tipFrame, anchorCfg)
-    local anchorPoint = anchorCfg.p or "BOTTOMRIGHT"
-    local posXEntry = tonumber(anchorCfg.x) or -((_G.CONTAINER_OFFSET_X or 0) + 13)
-    local posYEntry = tonumber(anchorCfg.y) or (_G.CONTAINER_OFFSET_Y or 0)
-    tipFrame:ClearAllPoints()
-    tipFrame:SetPoint(anchorPoint, UIParent, anchorPoint, posXEntry, posYEntry)
+    local point = anchorCfg.p or "BOTTOMRIGHT"
+    local x = tonumber(anchorCfg.x) or -((_G.CONTAINER_OFFSET_X or 0) + 13)
+    local y = tonumber(anchorCfg.y) or (_G.CONTAINER_OFFSET_Y or 0)
+    AnchorPlacementEngine.setPoint(tipFrame, point, UIParent, point, x, y)
 end
 
-function AnchorPlacementEngine.commitCornerPin(tipFrame, cornerPt)
-    local _, relFrame = tipFrame:GetPoint(1)
-    if PlatformBridge.issecret(relFrame) then return end
+function AnchorPlacementEngine.commitCornerPin(tipFrame, corner)
+    local ok, _, relFrame = pcall(tipFrame.GetPoint, tipFrame, 1)
+    if not ok or Kit.IsSecret(relFrame) then return end
     relFrame = relFrame or _G.GameTooltipDefaultContainer or UIParent
-    tipFrame:ClearAllPoints()
-    tipFrame:SetPoint(cornerPt, relFrame, cornerPt, 0, 0)
+    AnchorPlacementEngine.setPoint(tipFrame, corner, relFrame, corner, 0, 0)
 end
-
-local dismissInCombatActive = false
-EventDispatcher:attachTrigger("tooltip:show", function(_, tipFrame)
-    if dismissInCombatActive and tipFrame == GameTooltip then
-        tipFrame:Hide()
-    end
-end)
-EventDispatcher:attachTrigger("tooltip:hide", function(_, tipFrame)
-    if tipFrame == GameTooltip then
-        dismissInCombatActive = false
-    end
-end)
 
 function AnchorPlacementEngine.determineHoveredUnitContext()
-    local focusFrame = PlatformBridge.GetMouseFocus()
+    local focus = PlatformBridge.GetMouseFocus()
     local unitToken, hasUnitFrame
-    if focusFrame and focusFrame.unit then
-        unitToken, hasUnitFrame = focusFrame.unit, true
-    elseif focusFrame and focusFrame.GetAttribute then
-        unitToken = focusFrame:GetAttribute("unit")
+    if type(focus) == "table" and not isForbidden(focus) then
+        local okUnit, u = pcall(function() return focus.unit end)
+        if okUnit and u ~= nil then
+            unitToken, hasUnitFrame = u, true
+        elseif type(focus.GetAttribute) == "function" then
+            local okAttr, a = pcall(focus.GetAttribute, focus, "unit")
+            unitToken = okAttr and a or nil
+        end
     end
-    if not unitToken or PlatformBridge.issecret(unitToken) then
-        unitToken = "mouseover"
-    end
+    if Kit.IsSecret(unitToken) or type(unitToken) ~= "string" then unitToken = "mouseover" end
     return unitToken, hasUnitFrame
 end
 
+-- -> true while the tooltip follows the mouse
 function AnchorPlacementEngine.commitAnchorRule(tipFrame, ownerFrame, anchorCfg, hasUnitFrame, isFallbackPass)
-    if not anchorCfg then return end
-    local combatActive = InCombatLockdown()
-    if anchorCfg.hiddenInCombat and combatActive then
-        dismissInCombatActive = true
-        tipFrame:Hide()
-        return
+    if type(anchorCfg) ~= "table" then return false end
+    local combat = Kit.InCombat()
+    if anchorCfg.hiddenInCombat and combat then
+        AnchorPlacementEngine.setGate(tipFrame, "combat", true)
+        return false
     end
-    if (anchorCfg.returnInCombat and combatActive) or (anchorCfg.returnOnUnitFrame and hasUnitFrame) then
-        return
-    end
-    local posMode = anchorCfg.position
-    if posMode == "inherit" then
+    if (anchorCfg.returnInCombat and combat) or (anchorCfg.returnOnUnitFrame and hasUnitFrame) then return false end
+    local mode = anchorCfg.position
+    if mode == "inherit" then
         if not isFallbackPass then
-            return AnchorPlacementEngine.commitAnchorRule(tipFrame, ownerFrame, TooltipEngine.db.general.anchor, hasUnitFrame, true)
+            local g = generalCfg()
+            return AnchorPlacementEngine.commitAnchorRule(tipFrame, ownerFrame, g and g.anchor, hasUnitFrame, true)
         end
-    elseif posMode == "cursor" or posMode == "cursorRight" then
-        return AnchorPlacementEngine.bindTooltipToCursor(tipFrame, ownerFrame, anchorCfg)
-    elseif posMode == "static" then
+    elseif CURSOR_MODES[mode] then
+        -- (world units and objects, and the game's buttons and frames: 2026-12-03, user)
+        return AnchorPlacementEngine.bindTooltipToCursor(tipFrame, ownerFrame, anchorCfg, "none")
+    elseif mode == "static" then
         AnchorPlacementEngine.commitStaticPlacement(tipFrame, anchorCfg)
-    elseif CORNER_ANCHOR_MAP[posMode] then
-        AnchorPlacementEngine.commitCornerPin(tipFrame, CORNER_ANCHOR_MAP[posMode])
+    elseif CORNER_ANCHOR_MAP[mode] then
+        AnchorPlacementEngine.commitCornerPin(tipFrame, CORNER_ANCHOR_MAP[mode])
     end
+    return false
 end
 
 function TooltipEngine:PositionTooltip(tipFrame, ownerFrame)
-    if tipFrame ~= GameTooltip or not self.db then return end
-    dismissInCombatActive = false
+    if tipFrame ~= GameTooltip or type(self.db) ~= "table" then return end
     local unitToken, hasUnitFrame = AnchorPlacementEngine.determineHoveredUnitContext()
-    local unitCfg = self.db.unit
+    local unitCfg = self.db.unit or {}
     local cfg, fallback = self.db.general.anchor, true
-    if PlatformBridge.nosecret(UnitIsPlayer(unitToken)) then
+    local okPlayer, isPlayer = pcall(UnitIsPlayer, unitToken)
+    local okExists, exists = pcall(UnitExists, unitToken)
+    if okPlayer and Kit.Bool(isPlayer) and unitCfg.player then
         cfg, fallback = unitCfg.player.anchor, false
-    elseif PlatformBridge.nosecret(UnitExists(unitToken)) then
+    elseif okExists and Kit.Bool(exists) and unitCfg.npc then
         cfg, fallback = unitCfg.npc.anchor, false
     end
     if not AnchorPlacementEngine.commitAnchorRule(tipFrame, ownerFrame, cfg, hasUnitFrame, fallback) then
@@ -436,111 +850,164 @@ function TooltipEngine:PositionTooltip(tipFrame, ownerFrame)
     end
 end
 
--- Forbidden frames (e.g. nameplate aura buttons) also pass through the default
--- anchor; nothing can be anchored to them and SetOwner from our hook would error,
--- so such owners (and forbidden tooltips) are left to the default placement.
--- IsForbidden is the only method that is safe to call on a forbidden frame.
-function AnchorPlacementEngine.isFrameForbidden(frameObj)
-    if frameObj == nil then return false end
-    if PlatformBridge.issecret(frameObj) or type(frameObj) ~= "table" then return true end
-    local isForbiddenFn = frameObj.IsForbidden
-    if type(isForbiddenFn) ~= "function" then return false end
-    local isCallOk, isForbidden = pcall(isForbiddenFn, frameObj)
-    return (not isCallOk) or PlatformBridge.issecret(isForbidden) or isForbidden == true
-end
-
+-- the game's bag bar buttons set their own side anchor and bypass the default anchor (12-01)
 local function isBagBarButton(ownerFrame)
-    if not ownerFrame or AnchorPlacementEngine.isFrameForbidden(ownerFrame) then return false end
+    if not ownerFrame or isForbidden(ownerFrame) then return false end
     if ownerFrame == _G.MainMenuBarBackpackButton then return true end
     if type(ownerFrame.GetName) ~= "function" then return false end
-    local name = PlatformBridge.nosecret(ownerFrame:GetName())
-    return name and (name:match("^CharacterBag%d+Slot$") or name:match("^CharacterReagentBag%d+Slot$"))
+    local ok, name = pcall(ownerFrame.GetName, ownerFrame)
+    name = ok and Kit.Str(name) or nil
+    return name ~= nil and (name:match("^CharacterBag%d+Slot$") ~= nil or name:match("^CharacterReagentBag%d+Slot$") ~= nil)
 end
 
 local function placeBagBarTooltip(tipFrame, ownerFrame)
-    local cfg = TooltipEngine.db and TooltipEngine.db.general and TooltipEngine.db.general.anchor
-    if not cfg or AnchorPlacementEngine.isFrameForbidden(tipFrame) then return end
-    local inCombat = InCombatLockdown()
-    if inCombat and cfg.hiddenInCombat then
-        AnchorPlacementEngine.commitAnchorRule(tipFrame, ownerFrame, cfg, false, true)
+    local g = generalCfg()
+    local cfg = g and g.anchor
+    if type(cfg) ~= "table" or isForbidden(tipFrame) then return false end
+    local combat = Kit.InCombat()
+    if combat and cfg.hiddenInCombat then
+        AnchorPlacementEngine.setGate(tipFrame, "combat", true)
     elseif CURSOR_MODES[cfg.position] then
+        -- (the bag bar follows the mouse like the bag slots: 2026-12-01, user)
         return AnchorPlacementEngine.followCursorKeepContent(tipFrame, ownerFrame)
-    elseif cfg.position == "static" and (not inCombat or not cfg.returnInCombat)
+    elseif cfg.position == "static" and (not combat or not cfg.returnInCombat)
         and type(tipFrame.SetAnchorType) == "function" then
         if pcall(tipFrame.SetAnchorType, tipFrame, "ANCHOR_NONE") then
             AnchorPlacementEngine.commitStaticPlacement(tipFrame, cfg)
         end
     end
+    return false
+end
+
+-- the comparison tooltips go with a main tooltip that fades (the game hides them only when the main one is
+-- gone, at the end of its fade); a new owner of either brings them back
+local COMPARE_TIPS = {}
+for _, c in pairs({ _G.ShoppingTooltip1, _G.ShoppingTooltip2 }) do COMPARE_TIPS[#COMPARE_TIPS + 1] = c end
+local function compareFade(mainTip, on)
+    for _, c in ipairs(COMPARE_TIPS) do
+        if on then
+            if shownTip(c) and not isForbidden(c) and ownerOf(c) == mainTip then AnchorPlacementEngine.setGate(c, "fade", true) end
+        elseif gates[c] and gates[c].fade then
+            AnchorPlacementEngine.setGate(c, "fade", nil)
+        end
+    end
+end
+for _, c in ipairs(COMPARE_TIPS) do
+    if type(c.SetOwner) == "function" then
+        hooksecurefunc(c, "SetOwner", function(self)
+            if gates[self] and gates[self].fade then AnchorPlacementEngine.setGate(self, "fade", nil) end
+        end)
+    end
 end
 
 hooksecurefunc(GameTooltip, "SetOwner", function(tipFrame, ownerFrame, anchorType)
     if internalOwnerLock then return end
-    local followingCursor
-    -- The built-in bag buttons set their own side anchor and bypass GameTooltip_SetDefaultAnchor.
-    if anchorType and not PlatformBridge.issecret(anchorType) and anchorType ~= "ANCHOR_NONE" and isBagBarButton(ownerFrame) then
-        followingCursor = placeBagBarTooltip(tipFrame, ownerFrame)
+    AnchorPlacementEngine.onNewOwner(tipFrame, ownerFrame)
+    compareFade(tipFrame, false)
+    local following
+    if anchorType and not Kit.IsSecret(anchorType) and anchorType ~= "ANCHOR_NONE" and isBagBarButton(ownerFrame) then
+        following = placeBagBarTooltip(tipFrame, ownerFrame)
     else
-        followingCursor = AnchorPlacementEngine.followCursorForEzWoW(tipFrame, ownerFrame, anchorType)
+        following = AnchorPlacementEngine.followCursorForEzWoW(tipFrame, ownerFrame, anchorType)
     end
-    if not followingCursor then AnchorPlacementEngine.releaseCursorTracking(tipFrame) end
+    if not following then AnchorPlacementEngine.releaseCursorTracking(tipFrame) end
 end)
 
 hooksecurefunc("GameTooltip_SetDefaultAnchor", function(tipFrame, ownerFrame)
-    if AnchorPlacementEngine.isFrameForbidden(tipFrame) or AnchorPlacementEngine.isFrameForbidden(ownerFrame) then
-        return
-    end
+    if isForbidden(tipFrame) or isForbidden(ownerFrame) then return end
     TooltipEngine:PositionTooltip(tipFrame, ownerFrame)
     EventDispatcher:trigger("tooltip:anchor", tipFrame, ownerFrame)
 end)
 
+EventDispatcher:attachTrigger("tooltip:hide", function(_, tipFrame)
+    AnchorPlacementEngine.releaseCursorTracking(tipFrame)
+    applied[tipFrame] = nil
+end)
+
+-- fade-out off (the default; 2026-12-03 user: "대상에서 떼면 바로 없어지게"): a tooltip the game fades (a world
+-- unit or object, a unit frame the mouse left) is gone at once, with its comparison tooltips. It is hidden then:
+-- while the game fades it, the unit it shows stays the mouseover unit and stays outlined in the world (2026-12-04
+-- user: "외곽선도 바로 없어지게"). Made transparent first (the fade sets the alpha already in this frame).
+if type(GameTooltip.FadeOut) == "function" then
+    hooksecurefunc(GameTooltip, "FadeOut", function(self)
+        local g = generalCfg()
+        -- (a tooltip already hidden gets no OnHide to lift the gate: left alone)
+        if g and not g.fadeOut and self:IsShown() then
+            AnchorPlacementEngine.setGate(self, "fade", true)
+            emptyContent(self)
+            compareFade(self, true)
+            pcall(self.Hide, self)
+        end
+    end)
+end
+
 -----------------------------------------------------------------------------
--- Mouse moved out of the game window: the game keeps the cursor's last place,
--- so the frame under it never gets OnLeave and its tooltip stays. A cursor
--- that leaves the window was moving fast and then stops dead (the game no
--- longer gets its moves); a hand that stops slows down first (measured in the
--- game: about 60-90 per second at a stop, 2,000 and more when leaving). Fast,
--- then still for a moment: the tooltips are closed. Not while turning the
--- camera, and not with a gamepad (its cursor jumps between buttons).
+-- Mouse moved out of the game window: the game keeps the cursor's last place, so the frame under it never
+-- gets OnLeave and its tooltip stays. A cursor that leaves the window was moving fast and then stops dead
+-- (the game no longer gets its moves); a hand that stops slows down first (measured in game: about 60-90
+-- per second at a stop, 2,000 and more when leaving). Fast, then still for a moment: the tooltips go
+-- transparent until they hide or get another owner. Not while turning the camera, not with a gamepad.
+-- The watch runs only while the GameTooltip is shown.
 -----------------------------------------------------------------------------
 do
     local LEAVE_SPEED = 1000    -- cursor units per second (the screen is 768 high in them)
     local STILL_TIME = 0.3      -- seconds without a move
     local lastX, lastY
     local speed, sinceMove, done = 0, 0, false
+    local leftSet = false
+    local LEAVE_TIPS = {}
+    for _, tipFrame in pairs({ GameTooltip, _G.ShoppingTooltip1, _G.ShoppingTooltip2 }) do
+        LEAVE_TIPS[#LEAVE_TIPS + 1] = tipFrame
+    end
 
-    local function closeTooltips()
-        local g = TooltipEngine.db and TooltipEngine.db.general
+    function AnchorPlacementEngine.leftWindow()
+        local g = generalCfg()
         if g and g.closeOnWindowLeave == false then return end
         if type(IsMouselooking) == "function" and IsMouselooking() then return end
         if type(IsUsingGamepad) == "function" and IsUsingGamepad() then return end
-        if GameTooltip and GameTooltip:IsShown() and not AnchorPlacementEngine.isFrameForbidden(GameTooltip) then
-            -- a new owner first: buttons that redraw their own tooltip while
-            -- they own it (action buttons, bag slots) don't bring it back
-            pcall(GameTooltip.SetOwner, GameTooltip, UIParent, "ANCHOR_NONE")
-            GameTooltip:Hide()
-        end
-        for _, tip in ipairs({ _G.ShoppingTooltip1, _G.ShoppingTooltip2 }) do
-            if tip and tip:IsShown() then tip:Hide() end
+        for _, tipFrame in ipairs(LEAVE_TIPS) do
+            if shownTip(tipFrame) and not isForbidden(tipFrame) then
+                AnchorPlacementEngine.setGate(tipFrame, "left", ownerOf(tipFrame) or true)
+            end
         end
     end
 
     local watcher = CreateFrame("Frame")
+    watcher:Hide()
     watcher:SetScript("OnUpdate", function(_, elapsed)
+        if type(GetCursorPosition) ~= "function" then return end
         local x, y = GetCursorPosition()
-        if type(x) ~= "number" or type(y) ~= "number" or PlatformBridge.issecret(x) or PlatformBridge.issecret(y) then return end
-        sinceMove = sinceMove + (elapsed or 0)
+        x, y = Kit.Num(x), Kit.Num(y)
+        if not x or not y then return end
+        sinceMove = sinceMove + (Kit.Num(elapsed) or 0)
         if x ~= lastX or y ~= lastY then
             if lastX then
                 local dx, dy = x - lastX, y - lastY
                 speed = math.sqrt(dx * dx + dy * dy) / math.max(sinceMove, 0.001)
             end
             lastX, lastY, sinceMove, done = x, y, 0, false
+            -- (a move after a leave: the cursor is in the window - back, or a fast hand that stopped dead
+            --  on the same button: its tooltip shows again)
+            if leftSet then
+                leftSet = false
+                for _, tipFrame in ipairs(LEAVE_TIPS) do AnchorPlacementEngine.setGate(tipFrame, "left", nil) end
+            end
             return
         end
         if done or sinceMove < STILL_TIME then return end
         done = true
-        if speed >= LEAVE_SPEED then pcall(closeTooltips) end
+        if speed >= LEAVE_SPEED then
+            leftSet = true
+            pcall(AnchorPlacementEngine.leftWindow)
+        end
     end)
+    if type(GameTooltip.HookScript) == "function" then
+        GameTooltip:HookScript("OnShow", function()
+            lastX, lastY, speed, sinceMove, done, leftSet = nil, nil, 0, 0, false, false
+            watcher:Show()
+        end)
+        GameTooltip:HookScript("OnHide", function() watcher:Hide() end)
+    end
 end
 
 -----------------------------------------------------------------------------
@@ -571,12 +1038,17 @@ do
     local driver = CreateFrame("Frame")
     driver:Hide()
 
-    local function delayTips()
-        return GameTooltip, _G.ShoppingTooltip1, _G.ShoppingTooltip2
+    -- (a list without holes: a missing comparison tooltip must not end the loops early)
+    local DELAY_TIPS = {}
+    for _, tipFrame in pairs({ GameTooltip, _G.ShoppingTooltip1, _G.ShoppingTooltip2 }) do
+        DELAY_TIPS[#DELAY_TIPS + 1] = tipFrame
     end
     local function isDelayTip(tipFrame)
-        local a, b, c = delayTips()
-        return tipFrame ~= nil and (tipFrame == a or tipFrame == b or tipFrame == c)
+        if tipFrame == nil then return false end
+        for _, t in ipairs(DELAY_TIPS) do
+            if t == tipFrame then return true end
+        end
+        return false
     end
 
     -- seconds (0: tooltips show at once)
@@ -597,10 +1069,13 @@ do
     end
 
     local function setAlpha(alpha)
-        for _, tipFrame in ipairs({ delayTips() }) do
-            if tipFrame and not AnchorPlacementEngine.isFrameForbidden(tipFrame) then
+        for _, tipFrame in ipairs(DELAY_TIPS) do
+            if not AnchorPlacementEngine.isFrameForbidden(tipFrame) then
+                -- (coming up: unless it is kept invisible for another reason, e.g. hidden in combat)
+                local want = alpha
+                if want == 1 and TooltipEngine.GateAlpha then want = TooltipEngine.GateAlpha(tipFrame) end
                 local okA, cur = pcall(tipFrame.GetAlpha, tipFrame)
-                if not okA or PlatformBridge.issecret(cur) or cur ~= alpha then pcall(tipFrame.SetAlpha, tipFrame, alpha) end
+                if not okA or PlatformBridge.issecret(cur) or cur ~= want then pcall(tipFrame.SetAlpha, tipFrame, want) end
             end
         end
     end
@@ -620,8 +1095,8 @@ do
 
     -- lines still held from a fill that was not refilled since the hold ended
     local function heldLeft()
-        for _, tipFrame in ipairs({ delayTips() }) do
-            if tipFrame and held[tipFrame] and tipFrame:IsShown() then return true end
+        for _, tipFrame in ipairs(DELAY_TIPS) do
+            if held[tipFrame] and tipFrame:IsShown() then return true end
         end
         return false
     end
@@ -632,8 +1107,8 @@ do
         release()
         shownOwner = owner
         local list = {}
-        for _, tipFrame in ipairs({ delayTips() }) do
-            if tipFrame and held[tipFrame] and tipFrame:IsShown() then list[#list + 1] = { tipFrame, held[tipFrame] } end
+        for _, tipFrame in ipairs(DELAY_TIPS) do
+            if held[tipFrame] and tipFrame:IsShown() then list[#list + 1] = { tipFrame, held[tipFrame] } end
         end
         wipe(held)
         for _, entry in ipairs(list) do
@@ -641,6 +1116,9 @@ do
                 pcall(EventDispatcher.trigger, EventDispatcher, rec[1], unpack(rec, 3, rec[2] + 2))
             end
         end
+        -- (its first visible frame: placed for the size it has with the lines that just went on)
+        local follows, refresh = AnchorPlacementEngine.isFollowing, AnchorPlacementEngine.refreshCursorTooltipPosition
+        if follows and refresh and follows(GameTooltip) then pcall(refresh) end
     end
 
     -- EventDispatcher:trigger asks here for the info signals (tooltip:item / spell / unit)
@@ -704,7 +1182,7 @@ do
     local function keepHidden(self)
         if wait then pcall(self.SetAlpha, self, 0) end
     end
-    for _, tipFrame in ipairs({ delayTips() }) do
+    for _, tipFrame in ipairs(DELAY_TIPS) do
         if tipFrame then
             -- a fill of the tooltip from the game's code may show it with full alpha
             for _, method in ipairs({ "Show", "SetShown", "SetOwner" }) do

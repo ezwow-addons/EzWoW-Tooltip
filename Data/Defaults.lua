@@ -63,6 +63,7 @@ addon.db = {
             showTargetBy      = true,
             showModel         = true,
             showTalent        = true,
+            showRaceName      = true,
             showItemLevel     = true,
             showGearRating     = true,
             showMount         = true,

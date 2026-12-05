@@ -689,6 +689,15 @@ LOCALES.ruRU.managedBy = "Настраивается в %s"
 LOCALES.zhCN.managedBy = "在 %s 中设置"
 LOCALES.zhTW.managedBy = "在 %s 中設定"
 
+L_EN.showRaceName = "Show player race name"
+LOCALES.koKR.showRaceName = "플레이어 종족명 표시"
+LOCALES.deDE.showRaceName = "Volksname anzeigen"
+LOCALES.frFR.showRaceName = "Afficher la race du joueur"
+LOCALES.esES.showRaceName = "Mostrar raza del jugador"
+LOCALES.ruRU.showRaceName = "Показывать расу игрока"
+LOCALES.zhCN.showRaceName = "显示玩家种族名称"
+LOCALES.zhTW.showRaceName = "顯示玩家種族名稱"
+
 -- Show delay: seconds the mouse rests on a thing before its tooltip shows.
 L_EN.showDelay = "Tooltip delay"
 LOCALES.koKR.showDelay = "툴팁 표시 지연"
@@ -1114,28 +1123,10 @@ function SettingsDialog.fitFontStringToWidth(fs, text, maxWidth, baseSize, minSi
     end
 end
 
+-- Every setting back to its default; the language and all data (auction prices, aura casters, this
+-- window's place, one-time moves) stay, and the saved tables stay the same tables (Core/Init.lua).
 function SettingsDialog.resetAllToDefaults()
-    local keepLang = addon.db and addon.db.general and addon.db.general.language or "auto"
-    local keepAhPrices = EzWoW_TooltipDB and EzWoW_TooltipDB.auctionPrices
-    local keepAhTimes  = EzWoW_TooltipDB and EzWoW_TooltipDB.auctionTimes
-    local keepAhLast   = EzWoW_TooltipDB and EzWoW_TooltipDB.auctionLastScan
-    -- one-time settings moves and "who turned the compare setting on" survive a reset
-    local keepMigrated = EzWoW_TooltipDB and EzWoW_TooltipDB.migratedEquipCompare
-    local keepCompareSet = EzWoW_TooltipDB and EzWoW_TooltipDB.equipCompareCVarSet
-    local fresh = addon.DeepCopy(addon.defaultDB)
-    fresh.general.language = keepLang
-    EzWoW_TooltipDB = addon.DeepCopy(fresh)
-    if type(keepAhPrices) == "table" then EzWoW_TooltipDB.auctionPrices = keepAhPrices end
-    if type(keepAhTimes) == "table" then EzWoW_TooltipDB.auctionTimes = keepAhTimes end
-    if keepAhLast then EzWoW_TooltipDB.auctionLastScan = keepAhLast end
-    EzWoW_TooltipDB.migratedEquipCompare = keepMigrated
-    EzWoW_TooltipDB.equipCompareCVarSet = keepCompareSet
-    EzWoW_TooltipPerCharDB = addon.DeepCopy(fresh)
-    EzWoW_TooltipDB = EzWoW_TooltipDB
-    EzWoW_TooltipPerCharDB = EzWoW_TooltipPerCharDB
-    addon.db = EzWoW_TooltipDB
-    EventDispatcher:trigger("tooltip:variables:loaded")
-    EventDispatcher:trigger("EZWOW_TOOLTIP_GENERAL_INIT")
+    ns.Settings.Reset()
     SettingsDialog.commitTooltipVisuals()
     if addon.UpdateIssueReportState then addon:UpdateIssueReportState() end
     SettingsDialog.syncTooltipLocale()
@@ -1439,17 +1430,7 @@ function SettingsDialog.launchConfigWindow()
     createStyledCheckbox(215, -186, 160, "perChar",
         function() return EzWoW_TooltipDB and EzWoW_TooltipDB.general and EzWoW_TooltipDB.general.SavedVariablesPerCharacter end,
         function(entryValue)
-            EzWoW_TooltipDB.general.SavedVariablesPerCharacter = entryValue
-            if entryValue then
-                local savedDB = addon.DeepCopy(ns.CoreBootstrap.settingsView(EzWoW_TooltipDB, addon.defaultDB))
-                if type(EzWoW_TooltipPerCharDB) ~= "table" then EzWoW_TooltipPerCharDB = {} end
-                ns.CoreBootstrap.dropDataKeys(EzWoW_TooltipPerCharDB, addon.defaultDB)
-                addon.db = addon:MergeVariable(savedDB, EzWoW_TooltipPerCharDB)
-            else
-                addon.db = EzWoW_TooltipDB
-            end
-            EventDispatcher:trigger("tooltip:variables:loaded")
-            EventDispatcher:trigger("EZWOW_TOOLTIP_GENERAL_INIT")
+            ns.Settings.SetPerCharacter(entryValue)
             SettingsDialog.commitTooltipVisuals()
         end)
 
@@ -1647,6 +1628,9 @@ function SettingsDialog.launchConfigWindow()
         function(entryValue)
             addon.db.general.hoverDelay = math.max(0, math.min(15, entryValue)) / 10
         end, 0, 15, 1)
+    createStyledCheckbox(625, -360, 160, "showRaceName",
+        function() return addon.db.unit.player.showRaceName ~= false end,
+        function(entryValue) addon.db.unit.player.showRaceName = entryValue end)
 
     
     
@@ -1994,6 +1978,10 @@ function SlashCmdList.EZWOWTOOLTIP(msg)
         print("|cffAEE26AEzWoW - Tooltip:|r hover over a player or NPC to print their tooltip lines.")
     elseif msg == "static" or msg == "anchor" then
         SettingsDialog.switchStaticMover()
+    elseif msg == "blocktest" and ns.Dev then
+        -- (developer: test rows in the row block)
+        local on = ns.Dev.BlockTest()
+        print("|cffAEE26AEzWoW - Tooltip:|r " .. addon.EL(on and "blockTestOn" or "blockTestOff"))
     elseif msg:match("^lang") then
         local arg = msg:match("^%S+%s+(%S+)")
         local normalizeFullwidthCodepoint = arg and LANG_ALIASES[arg]

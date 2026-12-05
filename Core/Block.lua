@@ -1,0 +1,1023 @@
+--===========================================================================
+-- EzWoW - Tooltip
+-- Core/Block.lua : our own rows, drawn in our own text block under the game's rows
+--===========================================================================
+-- Our rows are not game tooltip rows: the game fills a bag slot's or a bar button's tooltip again every
+-- 0.2 s, and rows added to its list had to be added again in exactly the same order each time (they
+-- moved, flickered and went away for a moment). Instead:
+-- * The block is a frame of ours on the tooltip with our own text strings. Room for it comes from the
+--   tooltip's bottom padding (SetPadding) and its minimum width; the padding the tooltip already has (an
+--   embedded item, the 3D model on the left) is kept and ours is added to it. The game's OnShow clears
+--   the padding: it is put back from the post-hooks (Show, SetShown, SetPadding, ClearPadding).
+-- * Rows are data (Core/Providers.lua), collected first and laid out once. A fill whose rows are the same
+--   as what is drawn (the content fingerprint) does nothing.
+-- * Late rows fill their place in (item data arriving, a provider's background answer) without the
+--   tooltip being shown again; the row set of one hover stays (Core/Providers.lua).
+-- * When the game clears the tooltip the block waits one frame: a fill of the same thing in between keeps
+--   it (no blank frame on a refill). Hiding the tooltip or a new owner drops it at once.
+-- * Shift draws only our block again.
+-- * A row wider than about 25 letters goes on in the next lines, cut at its list marks (", " "·" ">" "/"),
+--   under its text; without Shift a row takes at most two lines and the second ends with "… Shift 더보기"
+--   (2026-12-04 user: drop lists and other long rows made the tooltip too wide).
+-- * Only our own text is measured (game rows can read back secret sizes in combat).
+-- * Nothing here takes the mouse, hides or re-owns the tooltip. It is shown again only to have the game lay
+--   its rows out again after our block changed the width outside a fill (Block.Relayout).
+local _, ns = ...
+local type, pairs, ipairs, tostring, pcall, select = type, pairs, ipairs, tostring, pcall, select
+local max, min, floor, abs = math.max, math.min, math.floor, math.abs
+local concat = table.concat
+local Kit = ns.Kit
+local addon = _G.EzWoW_Tooltip
+
+local Block = {}
+ns.Block = Block
+addon.Block = Block
+
+Block.INSET = 10        -- the game's text inset from the tooltip's edges
+Block.SPACING = 2       -- between rows (as the game's rows)
+Block.TOP_GAP = 2       -- between the game's last row and our first
+Block.RIGHT_GAP = 20    -- between the left and the right text of one row
+Block.WRAP_MIN = 260    -- a row that wraps may take at least this width
+Block.MAX_EM = 25       -- a row wider than this many font heights goes on in the next lines
+Block.MORE_LINES = 2    -- without Shift a long row takes at most this many lines (the rest: Shift)
+Block.CONT_INDENT = 14  -- a next line with no label or marker to line up with starts this far in
+Block.TAG_TEXT = "EzWoW - Tooltip"
+
+local weak = { __mode = "k" }
+local states = setmetatable({}, weak)     -- tooltip -> its block
+local pendingClear = {}                   -- block -> true: the tooltip was cleared, drop next frame if not filled
+local dirty = {}                          -- block -> true: work the rows out again next frame
+-- whether SetMinimumWidth counts the tooltip's text insets (learned once from a readable width)
+local minWidthHasInsets = nil
+
+local function num(v) return Kit.Num(v) end
+
+local function now()
+    local ok, t = pcall(GetTime)
+    return ok and num(t) or 0
+end
+
+-- the small grey font of the "EzWoW - ..." name line (the same object the shared tag sizer uses)
+local function tagFont()
+    local f = _G.EzWoWTooltipTagFont
+    if not f and type(CreateFont) == "function" then
+        f = CreateFont("EzWoWTooltipTagFont")
+        if f and f.CopyFontObject then
+            f:CopyFontObject(_G.GameTooltipTextSmall or _G.GameTooltipText)
+            local path, _, flags = f:GetFont()
+            if path then f:SetFont(path, 8, flags) end
+        end
+    end
+    return f
+end
+
+local function shown(frame)
+    local ok, v = pcall(frame.IsShown, frame)
+    return ok and Kit.Bool(v) == true
+end
+
+-- the tooltip's padding now (right, bottom, left, top), or nil when it cannot be read
+local function readPadding(tipFrame)
+    if type(tipFrame.GetPadding) ~= "function" then return nil end
+    local ok, r, b, l, t = pcall(tipFrame.GetPadding, tipFrame)
+    if not ok then return nil end
+    r, b, l, t = num(r), num(b), num(l or 0), num(t or 0)
+    if not (r and b and l and t) then return nil end
+    return r, b, l, t
+end
+
+local function readMinWidth(tipFrame)
+    if type(tipFrame.GetMinimumWidth) ~= "function" then return nil end
+    local ok, w = pcall(tipFrame.GetMinimumWidth, tipFrame)
+    return ok and num(w) or nil
+end
+
+function Block.State(tipFrame)
+    local st = states[tipFrame]
+    if not st then
+        st = { tip = tipFrame, lines = {}, lineH = {}, n = 0, token = 0, clearToken = -1,
+               base = { 0, 0, 0, 0 }, baseMin = 0, ourB = 0, ourMin = 0 }
+        states[tipFrame] = st
+        Block.Hook(st)
+    end
+    return st
+end
+
+function Block.Get(tipFrame) return states[tipFrame] end
+
+-----------------------------------------------------------------------------
+-- Padding and minimum width: ours on top of what the tooltip has
+-----------------------------------------------------------------------------
+function Block.ApplyPadding(st)
+    if not st.active or st.applying then return end
+    local tipFrame = st.tip
+    if not shown(tipFrame) then return end
+    local base = st.base
+    local wr, wb, wl, wt = base[1], base[2] + st.ourB, base[3], base[4]
+    local cr, cb, cl, ct = readPadding(tipFrame)
+    st.applying = true
+    local resized = false
+    if not cr or abs(cr - wr) > 0.5 or abs(cb - wb) > 0.5 or abs(cl - wl) > 0.5 or abs(ct - wt) > 0.5 then
+        if type(tipFrame.SetPadding) == "function" then pcall(tipFrame.SetPadding, tipFrame, wr, wb, wl, wt) end
+        resized = true
+    end
+    -- (the client's minimum width is the text's: the insets and the padding - the 3D model on the left - go on
+    --  top of it; 2026-12-04 user: a creature card was the model's width too wide. A client whose minimum is
+    --  the whole tooltip's: our text, the left padding under the block and the insets)
+    local extra = minWidthHasInsets and (Block.INSET * 2 + wl) or 0
+    local wantMin = max(st.baseMin or 0, st.ourMin + extra)
+    local curMin = readMinWidth(tipFrame)
+    if curMin == nil or abs(curMin - wantMin) > 0.5 then
+        if curMin ~= nil or st.appliedMin ~= wantMin then
+            st.appliedMin, st.lastOurMin = wantMin, wantMin
+            if type(tipFrame.SetMinimumWidth) == "function" then pcall(tipFrame.SetMinimumWidth, tipFrame, wantMin) end
+            resized = true
+        end
+    end
+    st.applying = false
+    -- (a tooltip that follows the mouse is placed again for its new size in this frame, not the next one:
+    -- 2026-12-03 dev check, "moved" 954 times on player tooltips while rows came in)
+    if resized then
+        local engine = ns.AnchorPlacementEngine
+        if engine and engine.isFollowing and engine.refreshCursorTooltipPosition and engine.isFollowing(tipFrame) then
+            pcall(engine.refreshCursorTooltipPosition)
+        end
+    end
+    -- the block sits on the padding the tooltip had, at our left edge
+    local x, y = Block.INSET + wl, Block.INSET + base[2]
+    if st.frame and (st.atX ~= x or st.atY ~= y) then
+        st.atX, st.atY = x, y
+        st.frame:ClearAllPoints()
+        st.frame:SetPoint("BOTTOMLEFT", tipFrame, "BOTTOMLEFT", x, y)
+        st.frame:SetPoint("BOTTOMRIGHT", tipFrame, "BOTTOMRIGHT", -Block.INSET, y)
+    end
+end
+
+-- someone else (the game, the model card) set the padding: that is the base ours goes on
+function Block.OnSetPadding(tipFrame, r, b, l, t)
+    local st = states[tipFrame]
+    if not st or not st.active or st.applying or not shown(tipFrame) then return end
+    r, b, l, t = num(r), num(b), num(l or 0), num(t or 0)
+    if r and b and l and t then st.base[1], st.base[2], st.base[3], st.base[4] = r, b, l, t end
+    Block.ApplyPadding(st)
+end
+
+function Block.OnClearPadding(tipFrame)
+    local st = states[tipFrame]
+    if not st or not st.active or st.applying or not shown(tipFrame) then return end
+    st.base[1], st.base[2], st.base[3], st.base[4] = 0, 0, 0, 0
+    Block.ApplyPadding(st)
+end
+
+function Block.OnSetMinimumWidth(tipFrame, w)
+    local st = states[tipFrame]
+    if not st or not st.active or st.applying or not shown(tipFrame) then return end
+    w = num(w)
+    if w then st.baseMin = w end
+    st.appliedMin = nil
+    Block.ApplyPadding(st)
+end
+
+-- Whether the minimum width is the whole tooltip's or its text's: told by the first readable width
+-- while our minimum is what holds the tooltip's width (the game's rows narrower than our block).
+function Block.OnSizeChanged(tipFrame)
+    local st = states[tipFrame]
+    if not st or not st.active or minWidthHasInsets ~= nil or not st.appliedMin then return end
+    local ok, w = pcall(tipFrame.GetWidth, tipFrame)
+    w = ok and num(w) or nil
+    if not w then return end
+    local r, _, l = readPadding(tipFrame)
+    if abs(w - st.appliedMin) < 1 then
+        minWidthHasInsets = true          -- the whole tooltip: our text would touch the edges
+        st.appliedMin = nil
+        Block.ApplyPadding(st)
+    elseif abs(w - st.appliedMin - Block.INSET * 2 - (r or 0) - (l or 0)) < 1 then
+        minWidthHasInsets = false         -- the text's: the insets and the padding on top
+    end
+end
+
+local function readOwner(tipFrame)
+    local ok, owner = pcall(tipFrame.GetOwner, tipFrame)
+    if not ok or Kit.IsSecret(owner) then return nil end
+    return owner
+end
+
+function Block.Hook(st)
+    local tipFrame = st.tip
+    local function post(method, fn)
+        if type(tipFrame[method]) == "function" then pcall(hooksecurefunc, tipFrame, method, fn) end
+    end
+    post("SetPadding", function(self, r, b, l, t) Block.OnSetPadding(self, r, b, l, t) end)
+    post("ClearPadding", function(self) Block.OnClearPadding(self) end)
+    post("SetMinimumWidth", function(self, w) Block.OnSetMinimumWidth(self, w) end)
+    post("Show", function(self)
+        local s = states[self]
+        if s then
+            Block.ApplyPadding(s)
+            Block.CheckTag(s)
+            Block.NoteSeen(s)
+        end
+    end)
+    post("SetShown", function(self) local s = states[self] if s then Block.ApplyPadding(s) end end)
+    post("SetOwner", function(self, owner) Block.OnSetOwner(self, owner) end)
+    if type(tipFrame.HookScript) == "function" then
+        pcall(tipFrame.HookScript, tipFrame, "OnTooltipCleared", function(self) Block.OnCleared(self) end)
+        pcall(tipFrame.HookScript, tipFrame, "OnHide", function(self) Block.OnHidden(self) end)
+        pcall(tipFrame.HookScript, tipFrame, "OnSizeChanged", function(self) Block.OnSizeChanged(self) end)
+    end
+end
+
+-----------------------------------------------------------------------------
+-- Drawing
+-----------------------------------------------------------------------------
+local function frameFor(st)
+    local f = st.frame
+    if f then return f end
+    f = CreateFrame("Frame", nil, st.tip)
+    -- (nothing on a tooltip takes the mouse: the thing under it would lose the mouse and its tooltip)
+    addon.NoMouse(f)
+    f:Hide()
+    st.frame = f
+    return f
+end
+
+local function lineFor(st, i)
+    local line = st.lines[i]
+    if line then return line end
+    local f = frameFor(st)
+    line = { left = f:CreateFontString(nil, "ARTWORK", "GameTooltipText"),
+             right = f:CreateFontString(nil, "ARTWORK", "GameTooltipText") }
+    line.left:SetJustifyH("LEFT")
+    line.right:SetJustifyH("RIGHT")
+    st.lines[i] = line
+    return line
+end
+
+local function setFont(line, small)
+    local want = small and tagFont() or _G.GameTooltipText
+    if want and line.font ~= want then
+        line.font = want
+        line.left:SetFontObject(want)
+        line.right:SetFontObject(want)
+    end
+end
+
+local function fontHeight(fs)
+    local ok, _, size = pcall(fs.GetFont, fs)
+    return ok and num(size) or 12
+end
+
+local function fingerprint(rows)
+    local parts = {}
+    for i, row in ipairs(rows) do
+        parts[i] = concat({ row.text, row.r, row.g, row.b, row.right or "", row.rr or "", row.rg or "", row.rb or "",
+            row.wrap and "w" or "", row.indent or "", row.small and "s" or "", row.reserve or "" }, "\1")
+    end
+    return concat(parts, "\2")
+end
+Block.Fingerprint = fingerprint
+
+-----------------------------------------------------------------------------
+-- Long rows: cut into lines at their list marks
+-----------------------------------------------------------------------------
+-- the widest row text, from the tooltip font's height (a bigger font keeps the same number of letters)
+function Block.MaxWidth()
+    local size = 12
+    local font = _G.GameTooltipText
+    if font and type(font.GetFont) == "function" then
+        local ok, _, s = pcall(font.GetFont, font)
+        s = ok and num(s) or nil
+        if s and s > 0 then size = s end
+    end
+    return floor(Block.MAX_EM * size + 0.5)
+end
+
+-- width of a text in the row's font (a hidden string of the block's own)
+local function measure(st, text, small)
+    local fs = st.measure
+    if not fs then
+        fs = frameFor(st):CreateFontString(nil, "ARTWORK", "GameTooltipText")
+        fs:SetWordWrap(false)
+        fs:Hide()
+        st.measure = fs
+    end
+    local want = small and tagFont() or _G.GameTooltipText
+    if want and st.measureFont ~= want then
+        st.measureFont = want
+        fs:SetFontObject(want)
+    end
+    fs:SetText(text)
+    return num(fs:GetStringWidth()) or 0
+end
+
+-- the parts of a text that are drawn as one: colour codes (open / close), pictures and links (never cut),
+-- letters (one UTF-8 character each)
+local function textParts(text)
+    local out, i, n = {}, 1, #text
+    while i <= n do
+        local b = text:byte(i)
+        if b == 124 then
+            local nx = text:sub(i + 1, i + 1)
+            if nx == "c" and text:find("^%x%x%x%x%x%x%x%x", i + 2) then
+                out[#out + 1] = { s = text:sub(i, i + 9), open = true }
+                i = i + 10
+            elseif nx == "r" then
+                out[#out + 1] = { s = "|r", close = true }
+                i = i + 2
+            elseif nx == "T" or nx == "A" or nx == "H" then
+                local e = text:find((nx == "T" and "|t") or (nx == "A" and "|a") or "|h", i + 2, true)
+                if e and nx == "H" then e = text:find("|h", e + 2, true) end
+                e = e or n
+                out[#out + 1] = { s = text:sub(i, e + 1), pic = true }
+                i = e + 2
+            else
+                out[#out + 1] = { s = text:sub(i, i + 1), ch = text:sub(i, i + 1) }
+                i = i + 2
+            end
+        else
+            local len = (b >= 240 and 4) or (b >= 224 and 3) or (b >= 192 and 2) or 1
+            local ch = text:sub(i, i + len - 1)
+            out[#out + 1] = { s = ch, ch = ch }
+            i = i + len
+        end
+    end
+    return out
+end
+
+-- a line may end after these marks (and the space after them)
+local LIST_MARKS = { [","] = true, ["\194\183"] = true, [">"] = true, ["/"] = true, ["\239\188\140"] = true,
+                     ["\227\128\129"] = true }
+local LABEL_MARKS = { [":"] = true, ["\239\188\154"] = true }
+
+local function moreHint()
+    local text = type(addon.EL) == "function" and addon.EL("moreShift") or nil
+    if type(text) ~= "string" or text == "" or text == "moreShift" then text = "Shift" end
+    return " |cff8398A6\226\128\166 " .. text .. "|r"
+end
+
+-- One row -> the rows it is drawn as: itself when it fits; else its text cut after list marks (", " " · "
+-- " > " " / ", before a "(") into lines, the next lines under its text (after its label "드롭: " when it has
+-- one, else after its marker). A part that does not fit on its own is cut at a space. Without Shift at most
+-- Block.MORE_LINES lines; the last one then ends with "… Shift 더보기" (Shift shows them all). cap: the most
+-- lines this row may take now (the lines its place had when the tooltip was first seen in this hover).
+function Block.Split(st, row, shift, cap)
+    if row.wrap or row.right or row.tag or row.blank or row.placeholder or type(row.text) ~= "string" then return { row } end
+    local maxW = Block.MaxWidth() - (row.indent or 0)
+    local small = row.small
+    if measure(st, row.text, small) <= maxW + 0.5 then return { row } end
+    local parts = textParts(row.text)
+    local cand, stack = {}, {}
+    local lastVis, letters, labelK, labelStack, leadK = nil, 0, nil, nil, 0
+    local leading = true
+    for k, t in ipairs(parts) do
+        if t.open then
+            stack[#stack + 1] = t.s
+        elseif t.close then
+            if stack[1] then stack[#stack] = nil end
+        elseif t.ch == " " then
+            local nextVis
+            for m = k + 1, #parts do
+                if parts[m].ch or parts[m].pic then
+                    nextVis = parts[m].ch or "pic"
+                    break
+                end
+            end
+            local copy = {}
+            for m = 1, #stack do copy[m] = stack[m] end
+            if not labelK and LABEL_MARKS[lastVis] then labelK, labelStack = k, copy end
+            if nextVis and nextVis ~= " " then
+                if LIST_MARKS[lastVis] or nextVis == "(" then
+                    cand[#cand + 1] = { k = k, p = 1, stack = copy }
+                elseif letters >= 4 then
+                    cand[#cand + 1] = { k = k, p = 2, stack = copy }
+                end
+            end
+        elseif t.ch or t.pic then
+            lastVis = t.ch or "pic"
+            if t.ch then letters = letters + 1 end
+        end
+        if leading then
+            if t.ch and t.ch ~= " " then leading = false else leadK = k end
+        end
+    end
+    if not cand[1] then return { row } end
+    local function textOf(from, to, openAtStart, openAtEnd)
+        local out = { concat(openAtStart) }
+        for m = from, to do out[#out + 1] = parts[m].s end
+        out[#out + 1] = string.rep("|r", #openAtEnd)
+        return concat(out)
+    end
+    -- the next lines start under the text: after the label when it is in the first half, else after the marker
+    local indent = 0
+    if labelK then
+        local w = measure(st, textOf(1, labelK, {}, labelStack), small)
+        if w <= maxW * 0.45 then indent = w end
+    end
+    if indent <= 0 and leadK > 0 then
+        local openAt = {}
+        for m = 1, leadK do
+            if parts[m].open then openAt[#openAt + 1] = parts[m].s elseif parts[m].close and openAt[1] then openAt[#openAt] = nil end
+        end
+        indent = measure(st, textOf(1, leadK, {}, openAt), small)
+    end
+    if indent <= 0 or indent > maxW * 0.45 then indent = Block.CONT_INDENT end
+    local hint = moreHint()
+    local limit = shift and math.huge or Block.MORE_LINES
+    if cap and cap < limit then limit = max(cap, 1) end
+    local lines = {}
+    local start, startOpen = 1, {}
+    while start <= #parts do
+        local avail = (#lines == 0) and maxW or (maxW - indent)
+        local restParts = { concat(startOpen) }
+        for m = start, #parts do restParts[#restParts + 1] = parts[m].s end
+        local rest = concat(restParts)
+        if measure(st, rest, small) <= avail + 0.5 then
+            lines[#lines + 1] = rest
+            break
+        end
+        local last = #lines + 1 >= limit
+        local tail = last and hint or ""
+        local pick
+        for prio = 1, 2 do
+            for _, c in ipairs(cand) do
+                if c.k >= start and c.p == prio then
+                    if measure(st, textOf(start, c.k, startOpen, c.stack) .. tail, small) <= avail + 0.5 then
+                        pick = c
+                    else
+                        break
+                    end
+                end
+            end
+            if pick then break end
+        end
+        if not pick then
+            for prio = 1, 2 do
+                for _, c in ipairs(cand) do
+                    if c.k >= start and c.p == prio then pick = c break end
+                end
+                if pick then break end
+            end
+        end
+        if not pick then
+            lines[#lines + 1] = rest
+            break
+        end
+        lines[#lines + 1] = textOf(start, pick.k, startOpen, pick.stack) .. tail
+        if last then break end
+        start, startOpen = pick.k + 1, pick.stack
+    end
+    -- (one line: the whole row, or its first line cut short with "… Shift" when its place has one line)
+    if not lines[1] or (#lines == 1 and lines[1] == row.text) then return { row } end
+    local out = {}
+    for i, text in ipairs(lines) do
+        local line = {}
+        for key, v in pairs(row) do line[key] = v end
+        line.text = text
+        if i > 1 then
+            line.indent = (row.indent or 0) + indent
+            line.cont = true
+        end
+        out[i] = line
+    end
+    return out
+end
+
+local TAG_ROW = { text = "", r = 0, g = 0, b = 0, right = Block.TAG_TEXT, rr = 0.5, rg = 0.5, rb = 0.5, small = true, tag = true }
+
+-- another EzWoW part's rows on this fill asked for the name line (Core/Base.lua): drawn also with no rows of ours
+local function nameAsked(tipFrame)
+    local f = addon.NameLineAsked
+    return type(f) == "function" and f(tipFrame) == true
+end
+
+-- the plain text of a shown game row ("" when hidden, nil when it cannot be read: secret)
+local function rowText(fs)
+    if not fs then return "" end
+    local okS, isShown = pcall(fs.IsShown, fs)
+    if not okS or Kit.Bool(isShown) ~= true then return "" end
+    local ok, t = pcall(fs.GetText, fs)
+    if not ok then return nil end
+    t = Kit.Str(t)
+    if not t then return nil end
+    return (t:gsub("|c%x%x%x%x%x%x%x%x", ""):gsub("|r", ""):gsub("^%s+", ""):gsub("%s+$", ""))
+end
+
+-- One "EzWoW - Tooltip" name line per tooltip, wherever it comes from (2026-12-03 dev check: twice, ten
+-- times in a minute): true when the game's rows show it already (a row another part put in the game's list).
+-- Line 1's left text is a title and does not count.
+function Block.GameHasTag(tipFrame)
+    local name = ns.Tip.NameOf(tipFrame)
+    if not name then return false end
+    local okN, n = pcall(tipFrame.NumLines, tipFrame)
+    n = okN and Kit.Num(n) or 0
+    for i = 1, min(n, 60) do
+        if rowText(_G[name .. "TextRight" .. i]) == Block.TAG_TEXT then return true end
+        if i > 1 and rowText(_G[name .. "TextLeft" .. i]) == Block.TAG_TEXT then return true end
+    end
+    return false
+end
+
+-- our block draws the name line on this tooltip now
+function Block.TagShown(tipFrame)
+    local st = states[tipFrame]
+    return st ~= nil and st.active == true and st.tagDrawn == true and shown(tipFrame)
+end
+
+-- a row that is only an EzWoW name line (Core/Providers.lua): the block draws the one name line itself
+local function nameRow(row)
+    local P = ns.Providers
+    return P ~= nil and P.IsNameRow ~= nil and P.IsNameRow(row) == true
+end
+
+-- rows -> drawn (true), or the block hidden when there is nothing to draw
+-- (one name line per tooltip, wherever a row comes from: a row that is only a name line is never drawn;
+-- st.srcOf[drawn row] = its place in `rows`, for the growth record)
+function Block.Render(st, rows)
+    local any, kept, srcOf = false, {}, {}
+    for i, row in ipairs(rows) do
+        if not nameRow(row) then
+            kept[#kept + 1] = row
+            srcOf[#kept] = i
+            if not row.blank then any = true end
+        end
+    end
+    local sameHover = st.active and st.hover ~= nil and st.drawnHover == st.hover
+    -- (the game's rows show the name line already: ours stays out)
+    local gameTag = Block.GameHasTag(st.tip)
+    -- (nothing left to say in a hover that drew rows: their places stay, the tooltip does not shrink)
+    if not any and not sameHover and (gameTag or not nameAsked(st.tip)) then
+        Block.Hide(st)
+        return false
+    end
+    local list = kept
+    if not gameTag then list[#list + 1] = TAG_ROW end
+    if not list[1] then
+        Block.Hide(st)
+        return false
+    end
+    -- (without Shift a long row is cut shorter: the same rows draw otherwise with Shift)
+    local shift = st.ctx ~= nil and st.ctx.shift == true
+    local fp = fingerprint(list) .. (shift and "\3S" or "")
+    if fp == st.fp and st.active then
+        local src, n = {}, 0
+        for i, count in ipairs(st.splitN or {}) do
+            for _ = 1, count do
+                n = n + 1
+                src[n] = srcOf[i]
+            end
+        end
+        st.srcOf = src
+        Block.ApplyPadding(st)
+        return true
+    end
+    local f = frameFor(st)
+    -- long rows go on in the next lines (each drawn line keeps its row's place in `rows`)
+    local whole = list
+    -- (a place keeps the lines it had when the tooltip was first seen in this hover: a late answer that is
+    --  longer than its "loading" place ends with "… Shift" rather than push the rows under it down; rows
+    --  worked out while the show delay holds the tooltip do not count)
+    local hover = st.hover
+    local caps
+    if hover then
+        caps = hover.lineCaps or {}
+        hover.lineCaps = caps
+    end
+    local seen = shown(st.tip) and not (addon.IsTooltipWaiting and addon.IsTooltipWaiting(st.tip))
+    local drawn, drawnSrc, splitN = {}, {}, {}
+    for i, row in ipairs(whole) do
+        local src = srcOf[i]
+        local lines = Block.Split(st, row, shift, src and caps and caps[src])
+        if src and caps and seen and not caps[src] then caps[src] = #lines end
+        splitN[i] = #lines
+        for _, line in ipairs(lines) do
+            drawn[#drawn + 1] = line
+            drawnSrc[#drawn] = srcOf[i]
+        end
+    end
+    list, srcOf = drawn, drawnSrc
+    -- widths first: wrapped rows take the width of the widest other row
+    local widest = 0
+    for i, row in ipairs(list) do
+        local line = lineFor(st, i)
+        setFont(line, row.small)
+        line.left:SetWidth(0)
+        line.left:SetWordWrap(false)
+        -- (a loading row keeps the room of its answer from the start: measured with this font)
+        local reserved = 0
+        if row.reserve and not row.wrap then
+            line.left:SetText(row.reserve)
+            reserved = min((row.indent or 0) + (num(line.left:GetStringWidth()) or 0), Block.MaxWidth())
+        end
+        line.left:SetText(row.text)
+        line.left:SetTextColor(row.r or 1, row.g or 1, row.b or 1)
+        if row.right then
+            line.right:SetText(row.right)
+            line.right:SetTextColor(row.rr or 1, row.rg or 1, row.rb or 1)
+            line.right:Show()
+        else
+            line.right:SetText("")
+            line.right:Hide()
+        end
+        line.left:Show()
+        if not row.wrap then
+            local w = (row.indent or 0) + (num(line.left:GetStringWidth()) or 0)
+            if row.right then w = w + Block.RIGHT_GAP + (num(line.right:GetStringWidth()) or 0) end
+            widest = max(widest, w, reserved)
+        end
+    end
+    local wrapWidth = max(widest, Block.WRAP_MIN)
+    local y = 0
+    st.lineH = {}
+    for i, row in ipairs(list) do
+        local line = st.lines[i]
+        local h
+        if row.wrap then
+            local w = wrapWidth - (row.indent or 0)
+            line.left:SetWidth(w)
+            line.left:SetWordWrap(true)
+            local textW = num(line.left:GetStringWidth()) or w
+            widest = max(widest, min(textW, w) + (row.indent or 0))
+        end
+        h = num(line.left:GetStringHeight()) or 0
+        if h <= 0 then h = fontHeight(line.left) end
+        if row.right then h = max(h, num(line.right:GetStringHeight()) or 0) end
+        line.left:ClearAllPoints()
+        line.left:SetPoint("TOPLEFT", f, "TOPLEFT", row.indent or 0, -y)
+        line.right:ClearAllPoints()
+        line.right:SetPoint("TOPRIGHT", f, "TOPRIGHT", 0, -y)
+        y = y + h + Block.SPACING
+        if srcOf[i] then st.lineH[srcOf[i]] = (st.lineH[srcOf[i]] or 0) + h + Block.SPACING end
+    end
+    for i = #list + 1, #st.lines do
+        local line = st.lines[i]
+        line.left:SetText("")
+        line.left:Hide()
+        line.right:SetText("")
+        line.right:Hide()
+    end
+    local height = max(y - Block.SPACING, 1)
+    -- one hover never shrinks (a shorter text, a loading row filled with less, the name line handed to the
+    -- game's rows): its width and height stay; Shift starts over (Block.OnShift)
+    if sameHover then
+        widest = max(widest, st.keepMin or 0)
+        height = max(height, st.keepH or 0)
+    end
+    st.keepMin, st.keepH = widest, height
+    f:SetHeight(height)
+    st.n, st.fp, st.rows, st.srcOf, st.whole, st.splitN = #list, fp, list, srcOf, whole, splitN
+    st.tagDrawn = not gameTag
+    st.drawnHover = st.hover
+    st.ourB = height + Block.TOP_GAP
+    st.ourMin = widest
+    if not st.active then
+        -- the padding the tooltip has now is the base (a model card, an embedded item)
+        local r, b, l, t = readPadding(st.tip)
+        if r then st.base[1], st.base[2], st.base[3], st.base[4] = r, b, l, t end
+        -- (a minimum of ours still on the tooltip is not the game's: 2026-12-04 every tooltip took the widest
+        --  block's width)
+        local m = readMinWidth(st.tip) or 0
+        if st.lastOurMin and abs(m - st.lastOurMin) < 0.5 then m = 0 end
+        st.baseMin = m
+        st.appliedMin, st.atX, st.atY = nil, nil, nil
+        st.active = true
+    end
+    f:Show()
+    Block.ApplyPadding(st)
+    return true
+end
+
+-- The tooltip is seen (shown, the show delay over): each row's place keeps the lines it has now for the rest
+-- of the hover (Block.Render: a late answer longer than its place ends with "… Shift").
+function Block.NoteSeen(st)
+    local hover = st.hover
+    if not (st.active and hover and st.splitN and st.srcOf) then return end
+    if addon.IsTooltipWaiting and addon.IsTooltipWaiting(st.tip) then return end
+    local caps = hover.lineCaps or {}
+    hover.lineCaps = caps
+    local n = 0
+    for _, count in ipairs(st.splitN) do
+        n = n + count
+        local src = st.srcOf[n]
+        if src and not caps[src] then caps[src] = count end
+    end
+end
+
+-- the block goes; the tooltip's padding and minimum width go back to what they were. The game clears the
+-- padding when it hides a tooltip, not the minimum width (2026-12-04 user: "툴팁이 옆으로 너무 넓은데" - every
+-- later tooltip kept the widest block's width): that goes back also on a hidden tooltip.
+function Block.Hide(st)
+    if st.frame then st.frame:Hide() end
+    st.fp, st.rows, st.n, st.drawnHover, st.whole = nil, nil, 0, nil, nil
+    st.keepMin, st.keepH, st.tagDrawn = nil, nil, nil
+    if not st.active then return end
+    st.active = false
+    local tipFrame = st.tip
+    st.applying = true
+    if shown(tipFrame) then
+        local base = st.base
+        if type(tipFrame.SetPadding) == "function" then pcall(tipFrame.SetPadding, tipFrame, base[1], base[2], base[3], base[4]) end
+    end
+    if type(tipFrame.SetMinimumWidth) == "function" then pcall(tipFrame.SetMinimumWidth, tipFrame, st.baseMin or 0) end
+    st.lastOurMin = nil
+    st.applying = false
+end
+
+-----------------------------------------------------------------------------
+-- Fills
+-----------------------------------------------------------------------------
+-- a hover: the same owner and the same thing on the same tooltip (numbered, with its start time: dev check)
+local hoverSerial = 0
+local function hoverFor(st, ctx)
+    local h = st.hover
+    if h and h.owner == ctx.owner and h.subject == ctx.subject and h.variant == (ctx.variant or "") then return h end
+    hoverSerial = hoverSerial + 1
+    h = { tip = st.tip, owner = ctx.owner, subject = ctx.subject, variant = ctx.variant or "", slots = {},
+          dataID = ctx.id or ctx.guid, serial = hoverSerial, at = now() }
+    st.hover = h
+    return h
+end
+
+function Block.OnItemReady(hover)
+    local st = hover and states[hover.tip]
+    if st and st.hover == hover then Block.Refresh(st.tip) end
+end
+
+-- the tooltip width our block asks for (its text, the left padding under it, the text insets); 0 without it
+local function needWidth(st)
+    if not st.active then return 0 end
+    return (st.ourMin or 0) + (st.base[3] or 0) + Block.INSET * 2
+end
+
+-- The live rows this fill added (Core/Providers.lua growOnce, logged from index `from` + 1): when, and the
+-- room our block took for them (developer check: the tooltip's one-time growth by design, Block.Grown).
+-- h = the height added for the record's rows (their own rows' height and spacing; when the block came with
+-- them, nothing else of ours being there, its name line and gap too; never more than the block grew);
+-- w = the tooltip width the block asks for afterwards, when it got wider.
+function Block.NoteGrowth(st, hover, from, beforeB, beforeW)
+    local log = hover.growLog
+    if not log or #log <= from then return end
+    local afterB = st.active and st.ourB or 0
+    local afterW = needWidth(st)
+    local mine, own, total = {}, {}, 0
+    for i = from + 1, #log do
+        local g, sum = log[i], 0
+        for k = g.start, g.start + g.rows - 1 do
+            sum = sum + (st.lineH[k] or 0)
+            mine[k] = true
+        end
+        own[i] = sum
+        total = total + sum
+    end
+    if beforeB <= 0 and afterB > 0 then
+        local others = false
+        for k, row in ipairs(st.rows or {}) do
+            local src = st.srcOf and st.srcOf[k]
+            if not (src and mine[src]) and not row.blank and not row.tag then others = true break end
+        end
+        if not others then
+            own[from + 1] = own[from + 1] + max(0, afterB - total)
+            total = max(total, afterB)
+        end
+    end
+    local left = max(0, min(afterB - beforeB, total))
+    local t = now()
+    for i = from + 1, #log do
+        local g = log[i]
+        g.at = t
+        g.h = min(own[i], left)
+        left = left - g.h
+        g.w = (i == from + 1 and afterW > beforeW + 0.5) and afterW or nil
+    end
+end
+
+-- The game lays its rows out when it shows the tooltip. A width our block asks for after that (rows that came
+-- late, the end of the show delay) left the game's wrapped rows as they were laid out: a row that now took
+-- one more line was drawn over by the row below it (2026-12-04 user screenshot: the comparison tooltip's
+-- "changes" heading over its first stat line). Then the game lays its rows out again (Show). Not inside a
+-- fill (the game shows the tooltip right after its post-calls), not while the show delay waits, and not while
+-- the tooltip is held transparent (a fading tooltip shown again would not go away).
+Block.relayouts = 0
+function Block.Relayout(st)
+    local tipFrame = st.tip
+    if st.relayout or not shown(tipFrame) or type(tipFrame.Show) ~= "function" then return false end
+    local tip = ns.Tip
+    if tip and tip.InPostCall and tip.InPostCall(tipFrame) then return false end
+    if addon.IsTooltipWaiting and addon.IsTooltipWaiting(tipFrame) then return false end
+    local engine = ns.AnchorPlacementEngine
+    if engine and engine.gateReasons and #engine.gateReasons(tipFrame) > 0 then return false end
+    st.relayout = true
+    pcall(tipFrame.Show, tipFrame)
+    st.relayout = false
+    Block.relayouts = Block.relayouts + 1
+    return true
+end
+
+local function compose(st)
+    local ctx = st.ctx
+    if not ctx then return end
+    ctx.waits = {}
+    local hover = st.hover
+    local logged = hover.growLog and #hover.growLog or 0
+    local beforeB, beforeW = st.active and st.ourB or 0, needWidth(st)
+    local rows = ns.Providers.Compose(ctx, hover)
+    Block.Render(st, rows)
+    if abs(needWidth(st) - beforeW) > 0.5 then Block.Relayout(st) end
+    if hover.growLog and #hover.growLog > logged then Block.NoteGrowth(st, hover, logged, beforeB, beforeW) end
+    for id in pairs(ctx.waits) do Kit.Items.OnReady(id, st.hover, Block.OnItemReady) end
+end
+
+-- The game's rows got the name line after our block drew its own (the game shows the tooltip after every
+-- fill: checked then, before the frame is drawn): ours goes, at once.
+function Block.CheckTag(st)
+    if not (st.active and st.tagDrawn and st.ctx and st.hover) then return end
+    if not Block.GameHasTag(st.tip) then return end
+    compose(st)
+end
+
+-- "tooltip:block": a fill of an allowed tooltip (after the in-place edits of the game's rows), or the end of the show delay
+function Block.OnFill(tipFrame, kind, data)
+    if not ns.Tip.Allowed(tipFrame) then return end
+    local st = states[tipFrame]
+    if not ns.Providers.HasKind(kind) then
+        if st then Block.Drop(tipFrame) end
+        return
+    end
+    local ctx = ns.Tip.Context(tipFrame, kind, data)
+    if not ctx then
+        if st then Block.Drop(tipFrame) end
+        return
+    end
+    st = st or Block.State(tipFrame)
+    st.token = st.token + 1
+    pendingClear[st] = nil
+    hoverFor(st, ctx)
+    st.ctx = ctx
+    compose(st)
+end
+
+-- worked out again in place (late data, Shift, a provider's new answer); one pass per frame
+function Block.Refresh(tipFrame)
+    local st = states[tipFrame]
+    if not st or not st.ctx then return end
+    dirty[st] = true
+    Kit.Defer("EzWoW-Tooltip:block", Block.FlushDirty)
+end
+
+function Block.FlushDirty()
+    local list = dirty
+    dirty = {}
+    for st in pairs(list) do
+        if st.ctx and st.hover and shown(st.tip) then
+            st.ctx.shift = ns.Tip.ShiftDown()
+            compose(st)
+        end
+    end
+end
+
+function Block.RefreshAll()
+    for tipFrame, st in pairs(states) do
+        if st.active or st.ctx then Block.Refresh(tipFrame) end
+    end
+end
+
+-- a background answer for one thing came: the tooltips showing it
+function Block.RefreshSubject(subject)
+    for tipFrame, st in pairs(states) do
+        if st.ctx and st.ctx.subject == subject then Block.Refresh(tipFrame) end
+    end
+end
+
+-- Shift: our block only (the row set may change: the player asked for it)
+function Block.OnShift()
+    for tipFrame, st in pairs(states) do
+        if st.ctx and st.hover and shown(tipFrame) then
+            st.hover.slots = {}
+            st.hover.lineCaps = nil
+            st.keepMin, st.keepH = nil, nil
+            Block.Refresh(tipFrame)
+        end
+    end
+end
+
+-- dropped at once (hidden, a new owner, lines turned off)
+function Block.Drop(tipFrame)
+    local st = states[tipFrame]
+    if not st then return end
+    pendingClear[st] = nil
+    dirty[st] = nil
+    st.ctx, st.hover = nil, nil
+    Block.Hide(st)
+end
+
+function Block.OnHidden(tipFrame)
+    local st = states[tipFrame]
+    if not st then return end
+    -- (the game cleared its padding on hide; the minimum width goes back in Block.Hide)
+    Block.Drop(tipFrame)
+end
+
+function Block.OnSetOwner(tipFrame, owner)
+    local st = states[tipFrame]
+    if not st or not st.hover then return end
+    if Kit.IsSecret(owner) or owner ~= st.hover.owner then Block.Drop(tipFrame) end
+end
+
+-- the game cleared the tooltip (a refill starts like this): drop the block next frame unless a fill of
+-- the same thing came meanwhile
+function Block.OnCleared(tipFrame)
+    local st = states[tipFrame]
+    if not st or not (st.active or st.ctx) then return end
+    st.clearToken = st.token
+    pendingClear[st] = true
+    Kit.Defer("EzWoW-Tooltip:clear", Block.FlushClears)
+end
+
+-- still the same thing (a fill without a post-call of ours, as for a one-line "retrieving" answer)
+local function sameThing(st)
+    if not shown(st.tip) or not st.hover then return false end
+    if readOwner(st.tip) ~= st.hover.owner then return false end
+    local f = st.tip.GetPrimaryTooltipData
+    if type(f) ~= "function" then return false end
+    local ok, data = pcall(f, st.tip)
+    if not ok or type(data) ~= "table" or Kit.IsSecret(data) then return false end
+    local okID, id = pcall(function() return data.id end)
+    local okGUID, guid = pcall(function() return data.guid end)
+    id = okID and (Kit.Num(id) or nil) or nil
+    guid = okGUID and Kit.Str(guid) or nil
+    local want = st.hover.dataID
+    return want ~= nil and (id == want or guid == want)
+end
+
+function Block.FlushClears()
+    local list = pendingClear
+    pendingClear = {}
+    for st in pairs(list) do
+        if st.token == st.clearToken and not sameThing(st) then Block.Drop(st.tip) end
+    end
+end
+
+-- what our block shows (developer check): plain texts, top to bottom
+function Block.Rows(tipFrame)
+    local st = states[tipFrame]
+    -- (cleared by the game and not filled again yet: the block goes next frame, it shows nothing of the new fill)
+    if not st or not st.active or not st.rows or pendingClear[st] then return {} end
+    local out = {}
+    for i, row in ipairs(st.whole or st.rows) do
+        out[i] = { text = row.text, right = row.right, placeholder = row.placeholder == true, tag = row.tag == true }
+    end
+    return out
+end
+
+-- the lines our block draws (a long row is cut into several): { { text, indent, cont = a row's next line } }
+function Block.Lines(tipFrame)
+    local st = states[tipFrame]
+    if not st or not st.active or not st.rows or pendingClear[st] then return {} end
+    local out = {}
+    for i, row in ipairs(st.rows) do
+        out[i] = { text = row.text, indent = row.indent or 0, cont = row.cont == true, tag = row.tag == true }
+    end
+    return out
+end
+
+-- The live rows our block added in this hover, oldest first (developer check: a tooltip that grows once by
+-- design for a live row is not a flicker): { hover = its number (0: none), at = its start time,
+-- count = rows added after its first fill, list = { { id, rows, at, h, w, first } } } (see Block.NoteGrowth;
+-- first = it came with the hover's first fill: part of how the tooltip started)
+function Block.Grown(tipFrame)
+    local st = states[tipFrame]
+    local hover = st and st.hover
+    if not hover then return { hover = 0, count = 0, list = {} } end
+    local out, count = {}, 0
+    for i, g in ipairs(hover.growLog or {}) do
+        out[i] = { id = g.id, rows = g.rows, at = g.at or hover.at, h = g.h or 0, w = g.w, first = g.first == true }
+        if not g.first then count = count + g.rows end
+    end
+    return { hover = hover.serial or 0, at = hover.at, count = count, list = out }
+end
+
+-- the things the tooltips with our block show now (subject -> true)
+function Block.ShownSubjects()
+    local out = {}
+    for tipFrame, st in pairs(states) do
+        if st.ctx and st.ctx.subject and shown(tipFrame) then out[st.ctx.subject] = true end
+    end
+    return out
+end
+
+-- frames of ours on a tooltip that take the mouse (must be none)
+function Block.MouseFrames()
+    local out = {}
+    for tipFrame, st in pairs(states) do
+        local f = st.frame
+        if f and type(f.IsMouseEnabled) == "function" then
+            local ok, on = pcall(f.IsMouseEnabled, f)
+            if ok and on then out[#out + 1] = tostring(ns.Tip.NameOf(tipFrame) or "?") end
+        end
+    end
+    return out
+end
+
+ns.events:attachTrigger("tooltip:block", function(_, tipFrame, kind, data) Block.OnFill(tipFrame, kind, data) end)
+Kit.On(Block, "MODIFIER_STATE_CHANGED", function(_, _, key)
+    if key == "LSHIFT" or key == "RSHIFT" then Block.OnShift() end
+end)

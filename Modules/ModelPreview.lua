@@ -9,23 +9,58 @@ local UnitModelPreviewer = ns.UnitModelPreviewer or {}
 ns.UnitModelPreviewer = UnitModelPreviewer
 local TooltipEngine = EzWoW_Tooltip
 local PlatformBridge = ns.compat
-local tooltipUnitRows = PlatformBridge.tooltipUnitRows   -- tooltip -> unit info row count (side table)
 local EventDispatcher = ns.events
 local nosecret = PlatformBridge.nosecret
+local Kit = ns.Kit
 
-local MIN_PREVIEW_WIDTH  = 72
-local MAX_PREVIEW_WIDTH  = 84
+-- One width for every unit and every fill. It used to follow the tooltip's height, read back while our row
+-- block was not laid out yet (the show delay hands it in after the unit): the game's refill a moment later
+-- read the full height and widened the column, so every world unit's tooltip grew 8-12 px about 0.1 s after
+-- it showed (2026-12-03 dev check: "UIParent ... 576x178 -> 584x178", every hover).
+local PREVIEW_WIDTH      = 84
 local EDGE_INSET_LEFT    = 2
 local EDGE_INSET_TOP     = 3
 local EDGE_INSET_BOTTOM  = 2
 local TEXT_GAP_PADDING   = 8
+local PREVIEW_PADDING    = PREVIEW_WIDTH + TEXT_GAP_PADDING
+UnitModelPreviewer.WIDTH, UnitModelPreviewer.PADDING = PREVIEW_WIDTH, PREVIEW_PADDING
 
 local previewContainer = nil
 local playerModelWidget = nil
 local activeOwnerTooltip = nil
+local activeOwner = nil          -- the tooltip's owner when the unit came (another owner: the card goes)
 local activeModelGUID = nil
-local activeBoxWidth = nil
+local clearPending = false       -- the tooltip was cleared: the card goes next frame unless the same unit came back
 local inLayoutSync = false
+local modelAlpha = nil           -- the model's own alpha as last set (nil: set it again)
+
+-- A 3D model is drawn whatever alpha its frames have: the tooltip went transparent (the mouse left the unit, the
+-- show delay still waiting) and its model stayed on the screen, following the mouse for 2 s (2026-12-04 user
+-- video 05:26, "툴팁은 없어지는데 3d는 남아 있네"). The model takes the alpha the tooltip is drawn with (the game's
+-- fade too), and 0 while the tooltip is kept transparent.
+local function drawnAlpha()
+    local tip = activeOwnerTooltip or GameTooltip
+    if not previewContainer or not previewContainer:IsShown() or not tip or not tip:IsShown() then return 0 end
+    if TooltipEngine.GateAlpha and TooltipEngine.GateAlpha(tip) == 0 then return 0 end
+    if TooltipEngine.IsTooltipWaiting and TooltipEngine.IsTooltipWaiting(tip) then return 0 end
+    local ok, a = pcall(previewContainer.GetEffectiveAlpha, previewContainer)
+    a = ok and Kit.Num(a) or 1
+    if a < 0.02 then return 0 end
+    return math.min(1, a)
+end
+
+function UnitModelPreviewer.syncModelAlpha()
+    if not playerModelWidget then return end
+    local a = drawnAlpha()
+    if a == modelAlpha then return end
+    modelAlpha = a
+    if type(playerModelWidget.SetModelAlpha) == "function" then
+        pcall(playerModelWidget.SetModelAlpha, playerModelWidget, a)
+    else
+        -- (a client without a model alpha: shown or not)
+        playerModelWidget:SetShown(a > 0)
+    end
+end
 
 -- Runs a layout step with inLayoutSync set; the flag is always cleared,
 -- even when the step raises an error (the error is still reported).
@@ -34,22 +69,6 @@ local function runLayoutSync(fn, ...)
     local ok, err = pcall(fn, ...)
     inLayoutSync = false
     if not ok and type(geterrorhandler) == "function" then geterrorhandler()(err) end
-end
-
-local function CountVisibleTooltipLines(tipFrame)
-    if not tipFrame or not tipFrame.NumLines then return 0 end
-    local baseName = tipFrame:GetName()
-    local total = tipFrame:NumLines() or 0
-    if not baseName then return total end
-    local count = 0
-    for i = 1, total do
-        local left = _G[baseName .. "TextLeft" .. i]
-        local txt = left and left:IsShown() and nosecret(left:GetText())
-        if txt and txt ~= "" and txt ~= " " then
-            count = count + 1
-        end
-    end
-    return math.max(count, tooltipUnitRows[tipFrame] or 0)
 end
 
 -- Modern tooltips take a left padding (SetPadding(right, bottom, left, top)) and then lay every
@@ -90,26 +109,37 @@ local function AlignTooltipTextColumn(tipFrame, xOffset)
     end
 end
 
+-- The model's room on the left. Written only when it differs from what the tooltip has (the row block keeps
+-- its own bottom padding on top of it and is told through its SetPadding post-hook); the minimum width is the
+-- row block's (Core/Block.lua), never touched here.
 function UnitModelPreviewer.refreshTooltipPadding(tipFrame, padWidth)
-    if not tipFrame then return end
+    if not tipFrame or not tipFrame.SetPadding then return end
     padWidth = padWidth or 0
-    if tipFrame.SetMinimumWidth then
-        pcall(tipFrame.SetMinimumWidth, tipFrame, 0)
+    if SupportsLeftPadding(tipFrame) then
+        local okP, r, _, l, t = pcall(tipFrame.GetPadding, tipFrame)
+        r, l, t = okP and Kit.Num(r) or nil, okP and Kit.Num(l) or nil, okP and Kit.Num(t) or nil
+        if r == 0 and t == 0 and l and math.abs(l - padWidth) < 0.5 then return end
+        -- room for the model on the left; the client keeps every line clear of it
+        pcall(tipFrame.SetPadding, tipFrame, 0, 0, padWidth, 0)
+    else
+        -- legacy: widen on the right, AlignTooltipTextColumn then shifts the lines
+        pcall(tipFrame.SetPadding, tipFrame, padWidth, 0)
     end
-    if tipFrame.SetPadding then
-        if SupportsLeftPadding(tipFrame) then
-            -- room for the model on the left; the client keeps every line clear of it
-            pcall(tipFrame.SetPadding, tipFrame, 0, 0, padWidth, 0)
-        else
-            -- legacy: widen on the right, AlignTooltipTextColumn then shifts the lines
-            pcall(tipFrame.SetPadding, tipFrame, padWidth, 0)
-        end
-    end
+end
+
+-- the tooltip's data is the unit the model shows (a refill of it is under way or done)
+function UnitModelPreviewer.showsModelUnit(tipFrame)
+    if not activeModelGUID or type(tipFrame.GetPrimaryTooltipData) ~= "function" then return false end
+    local ok, data = pcall(tipFrame.GetPrimaryTooltipData, tipFrame)
+    if not ok or type(data) ~= "table" or PlatformBridge.issecret(data) then return false end
+    local okG, guid = pcall(function() return data.guid end)
+    return okG and nosecret(guid) == activeModelGUID
 end
 
 function UnitModelPreviewer.preparePreviewWidgets()
     if previewContainer then return end
     previewContainer = CreateFrame("Frame", nil, GameTooltip)
+    if TooltipEngine.NoMouse then TooltipEngine.NoMouse(previewContainer) end
     previewContainer:SetFrameLevel(GameTooltip:GetFrameLevel() + 2)
     previewContainer:Hide()
 
@@ -125,12 +155,21 @@ function UnitModelPreviewer.preparePreviewWidgets()
     previewContainer.rightRule = rightRule
 
     playerModelWidget = CreateFrame("PlayerModel", nil, previewContainer)
+    if TooltipEngine.NoMouse then TooltipEngine.NoMouse(playerModelWidget) end
     playerModelWidget:SetPoint("TOPLEFT", previewContainer, "TOPLEFT", 1, -1)
     playerModelWidget:SetPoint("BOTTOMRIGHT", previewContainer, "BOTTOMRIGHT", -1, 1)
+    -- (each frame while the card is up: the tooltip's alpha changes without a call of ours - the game's fade)
+    previewContainer:SetScript("OnUpdate", UnitModelPreviewer.syncModelAlpha)
 
     if GameTooltip and type(GameTooltip.Show) == "function" then
         hooksecurefunc(GameTooltip, "Show", function(tipFrame)
             if inLayoutSync then return end
+            -- (cleared and shown with another thing than the unit: gone before its first frame; another addon's
+            -- Show in the middle of the unit's refill keeps it)
+            if clearPending and tipFrame == activeOwnerTooltip and not UnitModelPreviewer.showsModelUnit(tipFrame) then
+                UnitModelPreviewer.dismissPreviewWidget()
+                return
+            end
             if tipFrame == activeOwnerTooltip and previewContainer and previewContainer:IsShown() then
                 UnitModelPreviewer.layoutPreviewInTooltip(tipFrame)
             end
@@ -142,25 +181,13 @@ function UnitModelPreviewer.layoutPreviewInTooltip(tipFrame)
     if not previewContainer or not previewContainer:IsShown() or not tipFrame then return end
     if inLayoutSync then return end
 
-    local lineCount = CountVisibleTooltipLines(tipFrame)
-    local estimatedH = lineCount * 18 + 20
-    local actualH = tipFrame:GetHeight() or 0
-    local fullH = math.max(actualH, estimatedH, 104)
-    local targetW = math.max(MIN_PREVIEW_WIDTH, math.min(MAX_PREVIEW_WIDTH, math.floor(fullH * 0.65 + 0.5)))
-
-    if activeBoxWidth and targetW < activeBoxWidth then
-        targetW = activeBoxWidth
-    else
-        activeBoxWidth = targetW
-    end
-
-    local padW = targetW + TEXT_GAP_PADDING
-
     runLayoutSync(function()
-        -- 1. Reset lines to standard x=10 first so C++ GameTooltip:Show() computes clean width/height
+        -- 1. (a client without a left padding: lines back at x=10 so its Show measures them clean)
         AlignTooltipTextColumn(tipFrame, 10)
-        UnitModelPreviewer.refreshTooltipPadding(tipFrame, padW)
-        if tipFrame:IsShown() then
+        UnitModelPreviewer.refreshTooltipPadding(tipFrame, PREVIEW_PADDING)
+        -- (with a left padding the client lays the rows out for it itself, as for our row block: no Show of
+        -- ours; only a client without it is laid out again here)
+        if not SupportsLeftPadding(tipFrame) and tipFrame:IsShown() then
             pcall(tipFrame.Show, tipFrame)
         end
 
@@ -168,16 +195,17 @@ function UnitModelPreviewer.layoutPreviewInTooltip(tipFrame)
         previewContainer:ClearAllPoints()
         previewContainer:SetPoint("TOPLEFT", tipFrame, "TOPLEFT", EDGE_INSET_LEFT, -EDGE_INSET_TOP)
         previewContainer:SetPoint("BOTTOMLEFT", tipFrame, "BOTTOMLEFT", EDGE_INSET_LEFT, EDGE_INSET_BOTTOM)
-        previewContainer:SetWidth(targetW)
+        previewContainer:SetWidth(PREVIEW_WIDTH)
 
-        -- 3. Shift all tooltip text lines (1..N) into a single aligned column to the right of the 3D model
-        AlignTooltipTextColumn(tipFrame, EDGE_INSET_LEFT + targetW + TEXT_GAP_PADDING)
+        -- 3. (a client without a left padding: the lines move into a column right of the model)
+        AlignTooltipTextColumn(tipFrame, EDGE_INSET_LEFT + PREVIEW_PADDING)
     end)
 end
 
 function UnitModelPreviewer.dismissPreviewWidget()
     activeModelGUID = nil
-    activeBoxWidth = nil
+    activeOwner = nil
+    clearPending = false
     if previewContainer and previewContainer:IsShown() then
         previewContainer:Hide()
         if playerModelWidget and playerModelWidget.ClearModel then
@@ -206,17 +234,24 @@ function UnitModelPreviewer.hasModelPreviewEnabledForUnit(unitToken)
     return unitGroup and unitGroup.showModel and true or false
 end
 
+local function ownerOf(tipFrame)
+    local ok, owner = pcall(tipFrame.GetOwner, tipFrame)
+    if not ok or PlatformBridge.issecret(owner) then return nil end
+    return owner
+end
+
 EventDispatcher:attachTrigger("tooltip:unit", function(_, tipFrame, unitToken)
     if tipFrame ~= GameTooltip then return end
+    clearPending = false
     if not UnitModelPreviewer.hasModelPreviewEnabledForUnit(unitToken) then
         UnitModelPreviewer.dismissPreviewWidget()
         return
     end
     UnitModelPreviewer.preparePreviewWidgets()
     local guid = nosecret(UnitGUID(unitToken))
+    -- (the game fills a unit's tooltip again while it is up: the same unit keeps its model, no new load)
     local sameUnitShown = previewContainer:IsShown() and activeOwnerTooltip == tipFrame and guid and guid == activeModelGUID
     if not sameUnitShown then
-        activeBoxWidth = nil
         local isCallOk = pcall(playerModelWidget.SetUnit, playerModelWidget, unitToken)
         if not isCallOk then
             UnitModelPreviewer.dismissPreviewWidget()
@@ -226,23 +261,58 @@ EventDispatcher:attachTrigger("tooltip:unit", function(_, tipFrame, unitToken)
         if playerModelWidget.SetCamDistanceScale then pcall(playerModelWidget.SetCamDistanceScale, playerModelWidget, 1.05) end
         if playerModelWidget.SetFacing then pcall(playerModelWidget.SetFacing, playerModelWidget, -0.35) end
         activeModelGUID = guid
+        modelAlpha = nil
         previewContainer:Show()
     end
     activeOwnerTooltip = tipFrame
+    activeOwner = ownerOf(tipFrame)
+    -- (before its first frame: a tooltip still waiting for the show delay has no model on the screen)
+    UnitModelPreviewer.syncModelAlpha()
     -- Keep lines at x=10 during tooltip:unit so subsequent Show() measures cleanly before shifting
     AlignTooltipTextColumn(tipFrame, 10)
-    local padW = (activeBoxWidth or 76) + TEXT_GAP_PADDING
-    UnitModelPreviewer.refreshTooltipPadding(tipFrame, padW)
+    UnitModelPreviewer.refreshTooltipPadding(tipFrame, PREVIEW_PADDING)
 end)
 
-EventDispatcher:attachTrigger("tooltip:unit:post, tooltip:show, tooltip:layout", function(_, tipFrame)
+EventDispatcher:attachTrigger("tooltip:show, tooltip:layout", function(_, tipFrame)
     if tipFrame == activeOwnerTooltip then
         UnitModelPreviewer.layoutPreviewInTooltip(tipFrame)
     end
 end)
 
-EventDispatcher:attachTrigger("tooltip:cleared, tooltip:hide, tooltip:item, tooltip:spell, tooltip:quest", function(_, tipFrame)
+-- The game clears the tooltip at every fill. A refill of the same unit follows in the same frame and keeps
+-- the card (before: the card went at the clear and came back with the unit, its model loaded again); any
+-- other fill, a hide or another owner takes it away at once; a clear followed by nothing, next frame.
+function UnitModelPreviewer.flushClear()
+    if clearPending then UnitModelPreviewer.dismissPreviewWidget() end
+end
+
+EventDispatcher:attachTrigger("tooltip:cleared", function(_, tipFrame)
+    if tipFrame ~= GameTooltip or not activeOwnerTooltip then return end
+    clearPending = true
+    if Kit and Kit.Defer then
+        Kit.Defer("EzWoW-Tooltip:model-clear", UnitModelPreviewer.flushClear)
+    else
+        UnitModelPreviewer.dismissPreviewWidget()
+    end
+end)
+
+EventDispatcher:attachTrigger("tooltip:hide, tooltip:item, tooltip:spell, tooltip:quest", function(_, tipFrame)
     if tipFrame == GameTooltip then
         UnitModelPreviewer.dismissPreviewWidget()
     end
 end)
+
+-- a fill of anything but a unit (Core/Tip.lua, never held by the show delay)
+EventDispatcher:attachTrigger("tooltip:fill", function(_, tipFrame, kind)
+    if tipFrame == GameTooltip and kind ~= "unit" and activeOwnerTooltip then
+        UnitModelPreviewer.dismissPreviewWidget()
+    end
+end)
+
+if GameTooltip and type(GameTooltip.SetOwner) == "function" then
+    hooksecurefunc(GameTooltip, "SetOwner", function(tipFrame, owner)
+        if activeOwnerTooltip == tipFrame and (PlatformBridge.issecret(owner) or owner ~= activeOwner) then
+            UnitModelPreviewer.dismissPreviewWidget()
+        end
+    end)
+end
