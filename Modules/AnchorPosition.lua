@@ -228,19 +228,25 @@ end
 
 -- Preserve the visible top and left through a resize. Slide just far enough to fit the screen,
 -- leaving the tooltip on its current side of the mouse whenever that side still has room.
-local function restingPlan(previous, x, y, w, h, sw, sh, dx, dy)
+local function restingPlan(previous, x, y, w, h, sw, sh, dx, dy, stableEdges)
     if not previous or not previous.l or w > sw or h > sh then return nil end
     local margin = Place.MOUSE_MARGIN + 1
     local minimum, maximum = 0, sw - w
-    if previous.dir:find("Right$") then
-        minimum = max(minimum, x + margin)
-    elseif previous.dir:find("Left$") then
-        maximum = min(maximum, x - margin - w)
+    local t = min(sh, max(h, previous.t + dy))
+    local b = t - h
+    -- A pinned tooltip above or below the mouse can grow across its X coordinate without covering it.
+    local preferredLeft = previous.l + dx
+    local fitsAcross = stableEdges and (y < b - margin or y > t + margin)
+    if not fitsAcross then
+        if previous.dir:find("Right$") then
+            minimum = max(minimum, x + margin)
+        elseif previous.dir:find("Left$") then
+            maximum = min(maximum, x - margin - w)
+        end
     end
     if minimum > maximum then return nil end
-    local l = min(maximum, max(minimum, previous.l + dx))
-    local t = min(sh, max(h, previous.t + dy))
-    local b, r = t - h, l + w
+    local l = min(maximum, max(minimum, preferredLeft))
+    local r = l + w
     if Place.Contains(l, b, r, t, x, y, Place.MOUSE_MARGIN) then return nil end
     local offset = OFFSETS[previous.point]
     return { dir = previous.dir, point = previous.point, x = l + offset[1] * w, y = b + offset[2] * h,
@@ -697,23 +703,26 @@ function AnchorPlacementEngine.refreshCursorTooltipPosition(repick)
     -- the other side when the resting mouse moved a pixel - the side was picked again from the chosen direction).
     local dx, dy = x - (target.pickX or x), y - (target.pickY or y)
     local movement = max(abs(dx), abs(dy))
-    local rests = target.pickX ~= nil and movement <= Place.REST_PX
+    local steadyItem = target.bagSlot or (target.content and target.content:match("^item:"))
+    local rests = (steadyItem or not target.stableEdges) and target.pickX ~= nil and movement <= Place.REST_PX
     local sameHover = not repick and not subjectChanged
-    local keepSide = sameHover and (unitGUID ~= nil or target.compareLayout ~= nil or rests)
+    local keepSide = sameHover and (target.stableEdges or unitGUID ~= nil or target.compareLayout ~= nil or rests)
     local plan
     local nearbyResize = (w ~= target.lastW or h ~= target.lastH) and movement <= Place.RESIZE_FOLLOW_PX
-    -- Unit and spell refills can move the cursor-relative offset of the visible rectangle. Keep that
-    -- rectangle while it fits, so a longer mouse step does not snap back to the preset.
-    local followVisible = target.stableEdges and (world or movement <= Place.RESIZE_FOLLOW_PX)
-    if sameHover and (rests or nearbyResize or followVisible) and w and h then
-        plan = restingPlan(target.plan, x, y, w, h, sw, sh, rests and 0 or dx, rests and 0 or dy)
+    -- Keep the last visible rectangle tied to the cursor for this hover. Pick a different
+    -- corner only when it cannot fit on-screen without covering the mouse.
+    local verticalFlip = target.plan and h and movement > Place.RESIZE_FOLLOW_PX
+        and not fitsV(target.plan.dir, y, h, sh)
+    if sameHover and not verticalFlip and (rests or nearbyResize or target.stableEdges) and w and h then
+        plan = restingPlan(target.plan, x, y, w, h, sw, sh, rests and 0 or dx, rests and 0 or dy, target.stableEdges)
     end
     plan = plan or Place.Cursor({ dir = target.dir, kept = keepSide and target.curDir or nil,
-        keepUnitSide = unitGUID ~= nil, x = x, y = y, w = w, h = h, sw = sw, sh = sh })
+        keepUnitSide = unitGUID ~= nil or verticalFlip, x = x, y = y, w = w, h = h, sw = sw, sh = sh })
     if not plan then return end
     -- Comparisons fit their own height in repairComparisons; a late comparison must not lift the main card.
     if repick or subjectChanged or not rests then target.pickX, target.pickY = x, y end
     target.lastX, target.lastY, target.lastW, target.lastH = x, y, w, h
+    if not rests then target.placedCursorX, target.placedCursorY = x, y end
     target.sw, target.sh = sw, sh
     target.comparisonHeight = comparisonHeight
     if subject then target.subject = subject end
@@ -746,6 +755,13 @@ function AnchorPlacementEngine.releaseCursorTracking(tipFrame)
     end
 end
 
+-- The cursor sample that actually placed the card. Observer and placement
+-- callbacks may run in different orders from frame to frame.
+function TooltipEngine.CursorPlacementSample(tipFrame)
+    local target = activeCursorTarget
+    if target and target.tip == tipFrame then return target.placedCursorX, target.placedCursorY end
+end
+
 -- true while this tooltip follows the mouse (developer check)
 function AnchorPlacementEngine.isFollowing(tipFrame)
     return activeCursorTarget ~= nil and activeCursorTarget.tip == tipFrame
@@ -756,7 +772,8 @@ local function trackCursorTooltip(tipFrame, ownerFrame, anchorCfg)
     local target = activeCursorTarget or lastCursorTarget
     if not target or target.tip ~= tipFrame or target.owner ~= ownerFrame or target.dir ~= dir
         or (target.releasedAt and GetTime() - target.releasedAt > CURSOR_REFILL_GAP) then
-        target = { tip = tipFrame, owner = ownerFrame, dir = dir, bagSlot = isEzWoWBagSlot(ownerFrame) }
+        target = { tip = tipFrame, owner = ownerFrame, dir = dir,
+            bagSlot = isEzWoWBagSlot(ownerFrame), stableEdges = tipFrame == GameTooltip }
     end
     target.releasedAt = nil
     activeCursorTarget, lastCursorTarget = target, nil
@@ -1132,6 +1149,11 @@ hooksecurefunc(GameTooltip, "SetOwner", function(tipFrame, ownerFrame, anchorTyp
     if internalOwnerLock then return end
     AnchorPlacementEngine.onNewOwner(tipFrame, ownerFrame)
     compareFade(tipFrame, false)
+    local target = activeCursorTarget
+    -- Native refreshes can reset the anchor while keeping the same owner. The fill and Show hooks
+    -- will place that tooltip again using its current hover.
+    if not Kit.IsSecret(anchorType) and anchorType == "ANCHOR_NONE" and target and target.stableEdges
+        and target.tip == tipFrame and target.owner == ownerFrame then return end
     local following
     if anchorType and not Kit.IsSecret(anchorType) and anchorType ~= "ANCHOR_NONE" and isBagBarButton(ownerFrame) then
         following = placeBagBarTooltip(tipFrame, ownerFrame)
@@ -1266,6 +1288,7 @@ do
     local SET_LOAD_WAIT = 0.42     -- two opportunities for a set tooltip to refill with complete data
     local LAYOUT_QUIET = 0.045
     local LAYOUT_WAIT = 0.16
+    local ITEM_PROVIDER_WAIT = 0.19
     local wait = nil               -- { owner, since, refills, open } while the tooltip waits
     local shownOwner, hiddenAt = nil, 0
     local expiredItemOwner, expiredItemKey
@@ -1341,8 +1364,17 @@ do
         if tipFrame ~= GameTooltip then return end
         local owner = ownerOf(tipFrame)
         local target = activeCursorTarget
-        if target and target.tip == tipFrame and target.owner == owner then
-            target.stableEdges = kind == "unit" or kind == "spell" or (kind == "item" and not target.bagSlot)
+        if target and target.tip == tipFrame and target.owner == owner
+            and (kind == "item" or kind == "spell") and type(data) == "table" and not Kit.IsSecret(data) then
+            local id = Kit.Num(data.id)
+            if id and id > 0 then
+                local subject = kind .. ":" .. id
+                if target.content and target.content ~= subject then
+                    target.plan, target.curDir, target.lastX, target.lastY = nil, nil, nil, nil
+                    target.pickX, target.pickY = nil, nil
+                end
+                target.content = subject
+            end
         end
         local previous = worldSubject
         local world = isWorldOwner(owner) and not isForbidden(tipFrame) and not isForbidden(owner)
@@ -1372,8 +1404,8 @@ do
             end
         end
         if wait and wait.owner == owner then
-            wait.unit = kind == "unit"
-            wait.settling = wait.unit or kind == "item" or kind == "object" or kind == "spell"
+            wait.unit, wait.item = kind == "unit", kind == "item"
+            wait.settling = wait.unit or wait.item or kind == "object" or kind == "spell"
             wait.subject = worldSubject
         end
     end)
@@ -1424,7 +1456,10 @@ do
             current.layoutStarted = current.layoutStarted or now
             -- Held rows can change the measured size as they are added.
             noteWaitLayout(current, now)
-            if now - current.layoutStable < LAYOUT_QUIET and now - current.layoutStarted < LAYOUT_WAIT then return end
+            local waited = now - current.layoutStarted
+            local block = current.item and ns.Block and ns.Block.Get(GameTooltip)
+            if block and block.waiting and waited < ITEM_PROVIDER_WAIT then return end
+            if now - current.layoutStable < LAYOUT_QUIET and waited < LAYOUT_WAIT then return end
         end
         local follows, refresh = AnchorPlacementEngine.isFollowing, AnchorPlacementEngine.refreshCursorTooltipPosition
         if follows and refresh and follows(GameTooltip) then
@@ -1530,6 +1565,10 @@ do
             -- A native refill can write the default anchor again before Show. Correct it in this
             -- call, before drawing, and keep the existing per-frame check for later native writes.
             if target and target.tip == self and target.owner == owner and target.stableEdges and not isForbidden(self) then
+                local ok, anchor = Kit.SafeCall(self.GetAnchorType, self)
+                if ok and Kit.Str(anchor) and anchor ~= "ANCHOR_NONE" then
+                    pcall(self.SetAnchorType, self, "ANCHOR_NONE")
+                end
                 AnchorPlacementEngine.refreshCursorTooltipPosition()
             end
             local loading = TooltipEngine.IsItemLoading and TooltipEngine.IsItemLoading(self)

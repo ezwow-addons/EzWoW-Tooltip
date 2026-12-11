@@ -570,8 +570,8 @@ do
         return (inactivePattern and text:match(inactivePattern)) or (bonusPattern and text:match(bonusPattern))
     end
 
-    local function setSection(lines, knownName)
-        local fallbackTotal, fallbackFirst
+    local function setSection(lines, knownName, findSmall)
+        local fallbackTotal, fallbackFirst, smallName, smallTotal, smallFirst
         for i = 2, #lines do
             local text = lineText(lines[i])
             local name, worn, total
@@ -596,11 +596,27 @@ do
                         end
                     end
                     if last > endOfPieces then return name, total, i, last, total > 0 and required <= total, required end
-                    if name == knownName then fallbackTotal, fallbackFirst = total, i end
+                    if name == knownName then
+                        fallbackTotal, fallbackFirst = total, i
+                    elseif findSmall and total < 4 and not smallName then
+                        smallName, smallTotal, smallFirst = name, total, i
+                    end
                 end
             end
         end
         if fallbackFirst then return knownName, fallbackTotal, fallbackFirst, fallbackFirst + fallbackTotal, false end
+        if smallName then return smallName, smallTotal, smallFirst, smallFirst + smallTotal, false, nil, true end
+    end
+
+    -- The game can send a tiny first list without its bonus rows. Verify the
+    -- header with the game's set name before treating it as a set at all.
+    local function isItemSetName(id, name)
+        if not (C_Item and C_Item.GetItemInfo and C_Item.GetItemSetInfo) then return false end
+        local ok, setID = Kit.SafeCall(function() return select(16, C_Item.GetItemInfo(id)) end)
+        setID = ok and Kit.Num(setID)
+        if not setID or setID <= 0 then return false end
+        local found, setName = Kit.SafeCall(C_Item.GetItemSetInfo, setID)
+        return found and Kit.Str(setName) == name
     end
 
     local function copySet(lines, first, last)
@@ -645,7 +661,8 @@ do
                 if Kit.InCombat() then warmPending = true; return end
                 local okLink, item = pcall(_G.GetInventoryItemLink, "player", slot)
                 local link = okLink and Kit.Str(item)
-                if link and link:find("item:", 1, true) then
+                link = link and link:match("(item:[%d:%-]+)")
+                if link then
                     local ok, data = pcall(api, "player", slot)
                     local lines = ok and type(data) == "table" and not Kit.IsSecret(data) and data.lines
                     if type(lines) == "table" and not Kit.IsSecret(lines) then
@@ -698,13 +715,19 @@ do
         local lines = data.lines
         if not owner or type(lines) ~= "table" or Kit.IsSecret(lines) then clearFill(); return end
 
+        local id = Kit.Num(data.id)
         local location, linkAPI, link
         if getter == "GetInventoryItem" and Kit.Str(args[1]) == "player" then
             location, linkAPI = "player", _G.GetInventoryItemLink
             slot = slot or characterEquipmentSlot(owner)
         elseif not getter then
             slot = characterEquipmentSlot(owner)
-            if slot then location, linkAPI = "player", _G.GetInventoryItemLink end
+            if slot then
+                location, linkAPI = "player", _G.GetInventoryItemLink
+            elseif id and lastSet and lastSet.owner == owner and lastSet.id == id and type(lastSet.location) == "number" then
+                location, slot = lastSet.location, lastSet.slot
+                linkAPI = C_Container and C_Container.GetContainerItemLink
+            end
         elseif getter == "GetBagItem" then
             location = Kit.Num(args[1])
             linkAPI = C_Container and C_Container.GetContainerItemLink
@@ -714,7 +737,6 @@ do
             local requested = Kit.Num(args[1])
             if requested then location, slot, link = "id", 0, "item:" .. requested end
         end
-        local id = Kit.Num(data.id)
         -- A gear list row has its own link even if a native refill omits its getter.
         if location == nil and id and id > 0 and (Kit.Bool(owner.isGearRow) or Kit.Bool(owner.isSearchRow)) then
             local rowLink = Kit.Str(owner.link)
@@ -728,6 +750,16 @@ do
             local okLink, item = pcall(linkAPI, location, slot)
             link = okLink and Kit.Str(item)
         end
+        -- Color, label and hyperlink wrappers are display data, not part of the item variant.
+        link = link and link:match("(item:[%d:%-]+)")
+        local guid = Kit.Str(data.guid)
+        -- The same bag item can lose its full link while C_TooltipInfo refills it.
+        -- Reuse the verified variant only if the game still identifies the same instance.
+        if type(location) == "number" and id and guid and lastSet and lastSet.owner == owner
+            and lastSet.location == location and lastSet.slot == slot and lastSet.id == id and lastSet.guid == guid
+            and (not link or link == "item:" .. id) then
+            link = lastSet.link
+        end
         local linkID = link and tonumber(link:match("item:(%d+)"))
         if Kit.IsSecret(data.id) or not linkID or (id and id > 0 and id ~= linkID) then clearFill(); return end
         local cacheKey = location ~= "player" and (type(location) == "number" and "bag" or location) .. ":" .. link
@@ -735,8 +767,9 @@ do
         local sameSlot = lastSet and lastSet.owner == owner and lastSet.location == location
             and lastSet.slot == slot and lastSet.link == link
         local knownName = sameSlot and lastSet.name or (known and known.name)
-        local name, total, first, last, complete, required = setSection(lines, knownName)
-        if not name then clearFill(); return end
+        local findSmall = type(location) == "number" or location == "link" or location == "player"
+        local name, total, first, last, complete, required, small = setSection(lines, knownName, findSmall)
+        if not name or (small and not isItemSetName(linkID, name)) then clearFill(); return end
         local cached
         if sameSlot and lastSet.name == name then
             cached = lastSet
@@ -749,6 +782,9 @@ do
                 cached = known
             end
         end
+        -- Keep a cold one-to-three-piece answer hidden for a native refill. The
+        -- display gate still has a timeout for a genuine small set or a cold item.
+        if findSmall and not cached and total < 4 then pendingSet = data end
         if cached and (total < cached.total or not complete) then
             if location == "player" and cached.links then cached.links[slot] = link end
             local consumed = {}
@@ -757,7 +793,7 @@ do
         elseif complete then
             local rows = copySet(lines, first, last)
             lastSet = rows and { owner = owner, location = location, slot = slot, link = link,
-                name = name, total = total, rows = rows } or nil
+                id = linkID, guid = guid, name = name, total = total, rows = rows } or nil
             if rows and location == "player" then
                 rememberEquipment(name, total, rows, lines, first, slot, link)
             elseif rows and cacheKey then
@@ -769,7 +805,7 @@ do
             end
         else
             lastSet = nil
-            if (location == "player" or getter == "GetBagItem") and (total == 0 or (required or 0) > total) then
+            if total == 0 or (required or 0) > total then
                 pendingSet = data
             end
         end
@@ -797,6 +833,17 @@ do
         _G.GameTooltip:HookScript("OnHide", function()
             -- The game can hide and reopen the tooltip for the same item during a refill.
             replacement, pendingSet = nil, nil
+        end)
+    end
+    if itemType and lineTypes and lineTypes.None and type(processor) == "table"
+        and type(processor.AddTooltipPreCall) == "function" and type(processor.AddLinePreCall) == "function" then
+        processor.AddTooltipPreCall(itemType, function(tip, data)
+            local block = ns.Block
+            if block then block.PrepareNativeBagRows(tip, data) end
+        end)
+        processor.AddLinePreCall(lineTypes.None, function(tip, line)
+            local block = ns.Block
+            if block then return block.WrapNativeBagRow(tip, line) end
         end)
     end
 end
