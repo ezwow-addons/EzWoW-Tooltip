@@ -81,7 +81,10 @@ Place.FLIP_H = { topLeft = "topRight", topRight = "topLeft", bottomLeft = "botto
 -- side for a new placement is picked for at least this width; a side already taken is kept by the real width.
 Place.MIN_SIDE_ROOM = 340
 Place.MOUSE_MARGIN = 2   -- the mouse closer than this to the tooltip counts as covered
+Place.RESIZE_FOLLOW_PX = 32  -- keep a resize tied to nearby cursor movement
 Place.REST_PX = 4        -- the mouse this close to where the side was picked still rests (hand tremor)
+local COMPARE_HEADER_ROOM = 20  -- the game's equipped label sits above the comparison card
+local COMPARE_CURSOR_GAP = 8
 
 local FALLBACK = { "topRight", "topLeft", "bottomRight", "bottomLeft", "topCenter", "bottomCenter" }
 local OFFSETS = {
@@ -165,8 +168,8 @@ local function cursorPlan(d, x, y, w, h, sw, sh)
     local p = Place.PRESETS[d]
     local px, py = x + p.cx, y + p.cy
     local l, b, r, t = Place.RectAt(p.cp, px, py, w, h)
-    l, b, r, t = Place.Clamp(l, b, r, t, sw, sh)
-    return { dir = d, point = p.cp, x = px, y = py, l = l, b = b, r = r, t = t }
+    local cl, cb, cr, ct = Place.Clamp(l, b, r, t, sw, sh)
+    return { dir = d, point = p.cp, x = px + cl - l, y = py + cb - b, l = cl, b = cb, r = cr, t = ct }
 end
 
 -- how deep the mouse is inside a rect (0 or less: outside)
@@ -187,9 +190,20 @@ function Place.Cursor(input)
         local p = Place.PRESETS[dir]
         return { dir = dir, point = p.cp, x = x + p.cx, y = y + p.cy }
     end
-    local d = Place.FitDirection(dir, x, y, w, h, sw, sh, input.kept, input.minRoom)
-    local plan = cursorPlan(d, x, y, w, h, sw, sh)
+    -- A refill can add enough rows to cross the top or bottom. Keep the side of a resting cursor if the
+    -- whole width still fits and sliding along the edge keeps the card clear of the cursor.
     local margin = Place.MOUSE_MARGIN
+    local keptDir = input.kept
+    if Place.PRESETS[keptDir or ""] and input.keepUnitSide and not fitsV(keptDir, y, h, sh) then
+        local opposite = Place.FLIP_V[keptDir]
+        if opposite and fitsV(opposite, y, h, sh) then keptDir = opposite end
+    end
+    if Place.PRESETS[keptDir or ""] and fitsH(keptDir, x, w, sw) then
+        local kept = cursorPlan(keptDir, x, y, w, h, sw, sh)
+        if not Place.Contains(kept.l, kept.b, kept.r, kept.t, x, y, margin) then return kept end
+    end
+    local d = Place.FitDirection(dir, x, y, w, h, sw, sh, nil, input.minRoom)
+    local plan = cursorPlan(d, x, y, w, h, sw, sh)
     if not Place.Contains(plan.l, plan.b, plan.r, plan.t, x, y, margin) then return plan end
     -- the screen edge pushed it over the mouse: the first other side that stays off it
     local tried, best, bestDepth = { [d] = true }, plan, depth(plan, x, y)
@@ -212,9 +226,30 @@ function Place.Cursor(input)
     return best
 end
 
--- The comparison tooltips, anchored by the game while the main one was still moving, can end up on top of
--- each other or of the main one at a screen edge. input: { main, p, s = { l, b, r, t } (s may be nil), sw }
--- -> nil (they do not overlap), or a list of { who = "p" | "s", point, rel = "main" | "p" | "s", relPoint }
+-- Preserve the visible top and left through a resize. Slide just far enough to fit the screen,
+-- leaving the tooltip on its current side of the mouse whenever that side still has room.
+local function restingPlan(previous, x, y, w, h, sw, sh, dx, dy)
+    if not previous or not previous.l or w > sw or h > sh then return nil end
+    local margin = Place.MOUSE_MARGIN + 1
+    local minimum, maximum = 0, sw - w
+    if previous.dir:find("Right$") then
+        minimum = max(minimum, x + margin)
+    elseif previous.dir:find("Left$") then
+        maximum = min(maximum, x - margin - w)
+    end
+    if minimum > maximum then return nil end
+    local l = min(maximum, max(minimum, previous.l + dx))
+    local t = min(sh, max(h, previous.t + dy))
+    local b, r = t - h, l + w
+    if Place.Contains(l, b, r, t, x, y, Place.MOUSE_MARGIN) then return nil end
+    local offset = OFFSETS[previous.point]
+    return { dir = previous.dir, point = previous.point, x = l + offset[1] * w, y = b + offset[2] * h,
+        l = l, b = b, r = r, t = t }
+end
+
+-- input: { main, p, s = { l, b, r, t } (s may be nil), sw, sh, x, y = cursor when following,
+--          stable = keep placing the cards ourselves, preferred = layout from the same hover }
+-- A taller comparison can need a different top to stay in view. The equipped header needs its own room.
 function Place.Comparisons(input)
     if type(input) ~= "table" then return nil end
     local main, p, s, sw = input.main, input.p, input.s, input.sw
@@ -222,32 +257,100 @@ function Place.Comparisons(input)
     local pName, sName = "p", "s"
     if type(p) ~= "table" then p, s, pName, sName = s, nil, "s", nil end
     if type(p) ~= "table" then return nil end
-    local overlap = Place.Overlaps(main, p)
-    if s then overlap = overlap or Place.Overlaps(main, s) or Place.Overlaps(p, s) end
-    if not overlap then return nil end
+    local maxTop = num(input.sh) and max(0, input.sh - COMPARE_HEADER_ROOM) or nil
+    local function topFor(rect)
+        if not maxTop then return main[4] end
+        return min(maxTop, max(rect[4] - rect[2], main[4]))
+    end
+    local x, y = input.x, input.y
+    local pixel = input.pixel or 0
+    local function coversMouse(l, b, r, t)
+        return x ~= nil and y ~= nil and Place.Contains(l, b, r, t, x, y, Place.MOUSE_MARGIN)
+    end
+    local function needsRepair(rect)
+        return Place.Overlaps(main, rect) or rect[1] < -1 or rect[3] > sw + 1
+            or (maxTop and abs(rect[4] - topFor(rect)) > 1)
+            or (input.compact and abs(rect[1] - main[3]) > 1 and abs(rect[3] - main[1]) > 1)
+            or coversMouse(rect[1], rect[2], rect[3], rect[4])
+    end
+    if not input.stable and not needsRepair(p) and not (s and (needsRepair(s) or Place.Overlaps(p, s))) then return nil end
     local left, rightRoom = main[1], sw - main[3]
     local pw, sw2 = p[3] - p[1], s and (s[3] - s[1]) or 0
-    local function attach(list, who, rel, onLeft)
-        list[#list + 1] = { who = who, rel = rel, point = onLeft and "TOPRIGHT" or "TOPLEFT",
-                            relPoint = onLeft and "TOPLEFT" or "TOPRIGHT" }
+    local rects = { [pName] = p, main = main }
+    if s then rects[sName] = s end
+    local function attach(who, rel, onLeft, edge, gap, previous)
+        local rect = rects[who]
+        local w, h = rect[3] - rect[1], rect[4] - rect[2]
+        local top = topFor(rect)
+        local adjacent = onLeft and edge - gap or edge + gap
+        local l = onLeft and adjacent - w or adjacent
+        local offset = 0
+        if coversMouse(l, top - h, l + w, top) then
+            -- Leave a gap for the cursor when the whole card fits just beyond it.
+            local clearEdge = onLeft and (x - COMPARE_CURSOR_GAP) or (x + COMPARE_CURSOR_GAP)
+            local shift = clearEdge - adjacent
+            if (onLeft and shift >= 0) or (not onLeft and shift <= 0) then return nil end
+            offset = clearEdge - edge
+            l = l + shift
+        end
+        if l < 0 or l + w > sw then return nil end
+        if pixel > 0 then
+            -- Adjacent cards can change width by a pixel on a native refill. Hold each
+            -- card's visible corner relative to the main tooltip while it still fits.
+            local old = previous and previous[who]
+            if old then
+                local oldLeft, oldTop = main[1] + old.x, main[4] + old.y
+                local inside = oldLeft >= 0 and oldLeft + w <= sw and oldTop >= h
+                    and (not maxTop or oldTop <= maxTop)
+                local separate = onLeft and oldLeft + w <= edge or not onLeft and oldLeft >= edge
+                if inside and separate and abs(oldLeft - l) <= pixel + 0.001 and abs(oldTop - top) <= pixel + 0.001
+                    and not coversMouse(oldLeft, oldTop - h, oldLeft + w, oldTop) then
+                    l, top = oldLeft, oldTop
+                end
+            end
+            return { who = who, rel = "main", point = "TOPLEFT", relPoint = "TOPLEFT",
+                     x = l - main[1], y = top - main[4] }, onLeft and l or l + w
+        end
+        local relTop = rel == "main" and main[4] or topFor(rects[rel])
+        return { who = who, rel = rel, point = onLeft and "TOPRIGHT" or "TOPLEFT",
+                 relPoint = onLeft and "TOPLEFT" or "TOPRIGHT", x = offset, y = top - relTop }, onLeft and l or l + w
     end
-    local out = {}
-    if pw + sw2 <= max(left, rightRoom) then
-        local onLeft = left >= rightRoom
+    local function sameSide(onLeft, previous)
+        local room = onLeft and left or rightRoom
+        if pw + sw2 > room then return nil end
+        local gap = min(pixel, (room - pw - sw2) / (s and 2 or 1))
         local near, far = pName, s and sName or nil
         if not onLeft and far then near, far = far, near end
-        attach(out, near, "main", onLeft)
-        if far then attach(out, far, near, onLeft) end
-    elseif s and pw <= left and sw2 <= rightRoom then
-        attach(out, pName, "main", true)
-        attach(out, sName, "main", false)
-    elseif s and sw2 <= left and pw <= rightRoom then
-        attach(out, sName, "main", true)
-        attach(out, pName, "main", false)
-    else
-        return nil
+        local first, edge = attach(near, "main", onLeft, onLeft and main[1] or main[3], gap, previous)
+        if not first or not far then return first and { first } end
+        local farRoom = onLeft and edge or sw - edge
+        local farWidth = far == pName and pw or sw2
+        local second = attach(far, near, onLeft, edge, min(gap, max(0, farRoom - farWidth)), previous)
+        if second then return { first, second } end
     end
-    return out
+    local function split(leftTip, leftWidth, rightTip, rightWidth, previous)
+        if leftWidth > left or rightWidth > rightRoom then return nil end
+        local a = attach(leftTip, "main", true, main[1], min(pixel, left - leftWidth), previous)
+        local b = attach(rightTip, "main", false, main[3], min(pixel, rightRoom - rightWidth), previous)
+        if a and b then return { a, b } end
+    end
+    local function layoutFor(layout)
+        local previous = layout == input.preferred and input.previous or nil
+        if layout == "left" then return sameSide(true, previous) end
+        if layout == "right" then return sameSide(false, previous) end
+        if s and layout == "primaryLeft" then return split(pName, pw, sName, sw2, previous) end
+        if s and layout == "secondaryLeft" then return split(sName, sw2, pName, pw, previous) end
+    end
+    if input.preferred then
+        local plan = layoutFor(input.preferred)
+        if plan then return plan, input.preferred end
+    end
+    local first, second = "left", "right"
+    if left < rightRoom then first, second = second, first end
+    for _, layout in ipairs({ first, second, "primaryLeft", "secondaryLeft" }) do
+        local plan = layoutFor(layout)
+        if plan then return plan, layout end
+    end
 end
 -- (end of the planner)
 
@@ -314,6 +417,13 @@ end
 
 local function isWorldOwner(owner)
     return owner == nil or owner == UIParent or owner == _G.WorldFrame
+end
+
+local function isEzWoWBagSlot(owner)
+    if type(owner) ~= "table" or isForbidden(owner) or type(owner.GetName) ~= "function" then return false end
+    local ok, name = pcall(owner.GetName, owner)
+    name = ok and Kit.Str(name) or nil
+    return name ~= nil and name:find("^EzWoWBagsSlot%d+$") ~= nil
 end
 
 -----------------------------------------------------------------------------
@@ -549,9 +659,10 @@ end
 local cursorDriver = CreateFrame("Frame")
 cursorDriver:Hide()
 local activeCursorTarget, lastCursorTarget = nil, nil
+local worldUnitGUID, worldSubject
 local CURSOR_REFILL_GAP = 0.25     -- a target given up less than this ago (a refill) is taken again: same side
 
-function AnchorPlacementEngine.refreshCursorTooltipPosition()
+function AnchorPlacementEngine.refreshCursorTooltipPosition(repick)
     local target = activeCursorTarget
     if not target then return end
     local tipFrame = target.tip
@@ -566,24 +677,55 @@ function AnchorPlacementEngine.refreshCursorTooltipPosition()
     local sw, sh = screenFor(tipFrame)
     if not x or not sw then return end
     local w, h = sizeOf(tipFrame)
+    local topInset = COMPARE_HEADER_ROOM * scaleOf(UIParent) / scaleOf(tipFrame)
+    if h and h + topInset <= sh then sh = sh - topInset end
+    local comparisonHeight, comparisonMoved = AnchorPlacementEngine.comparisonHeight(tipFrame, target.compareLayout ~= nil)
+    local world = tipFrame == GameTooltip and isWorldOwner(target.owner)
+    local unitGUID = world and worldUnitGUID or nil
+    local subject = world and worldSubject or nil
+    local subjectChanged = subject ~= nil and target.subject ~= subject
     local still = target.lastX == x and target.lastY == y
-    if still and target.lastW == w and target.lastH == h and applied[tipFrame] and pointIntact(tipFrame, applied[tipFrame]) then
+    local pinTopLeft = target.stableEdges == true and w ~= nil and h ~= nil
+    if not repick and not subjectChanged and still and target.lastW == w and target.lastH == h and target.sw == sw and target.sh == sh
+        and target.comparisonHeight == comparisonHeight and target.pinnedTopLeft == pinTopLeft
+        and applied[tipFrame] and pointIntact(tipFrame, applied[tipFrame]) then
+        if comparisonMoved then AnchorPlacementEngine.repairComparisons(tipFrame) end
         return
     end
     -- the mouse rests: the side taken stays while it fits (rows arriving made it jump, 11-23). A few pixels from
     -- where the side was picked still count as resting (2026-12-05 dev check: a Bags slot tooltip jumped 278 px to
     -- the other side when the resting mouse moved a pixel - the side was picked again from the chosen direction).
-    local rests = target.pickX ~= nil and abs(x - target.pickX) <= Place.REST_PX
-        and abs(y - target.pickY) <= Place.REST_PX
-    local plan = Place.Cursor({ dir = target.dir, kept = rests and target.curDir or nil, x = x, y = y,
-                                w = w, h = h, sw = sw, sh = sh })
+    local dx, dy = x - (target.pickX or x), y - (target.pickY or y)
+    local movement = max(abs(dx), abs(dy))
+    local rests = target.pickX ~= nil and movement <= Place.REST_PX
+    local sameHover = not repick and not subjectChanged
+    local keepSide = sameHover and (unitGUID ~= nil or target.compareLayout ~= nil or rests)
+    local plan
+    local nearbyResize = (w ~= target.lastW or h ~= target.lastH) and movement <= Place.RESIZE_FOLLOW_PX
+    -- Unit and spell refills can move the cursor-relative offset of the visible rectangle. Keep that
+    -- rectangle while it fits, so a longer mouse step does not snap back to the preset.
+    local followVisible = target.stableEdges and (world or movement <= Place.RESIZE_FOLLOW_PX)
+    if sameHover and (rests or nearbyResize or followVisible) and w and h then
+        plan = restingPlan(target.plan, x, y, w, h, sw, sh, rests and 0 or dx, rests and 0 or dy)
+    end
+    plan = plan or Place.Cursor({ dir = target.dir, kept = keepSide and target.curDir or nil,
+        keepUnitSide = unitGUID ~= nil, x = x, y = y, w = w, h = h, sw = sw, sh = sh })
     if not plan then return end
-    if not rests then target.pickX, target.pickY = x, y end
+    -- Comparisons fit their own height in repairComparisons; a late comparison must not lift the main card.
+    if repick or subjectChanged or not rests then target.pickX, target.pickY = x, y end
     target.lastX, target.lastY, target.lastW, target.lastH = x, y, w, h
-    local turned = target.curDir ~= nil and target.curDir ~= plan.dir
-    target.curDir = plan.dir
-    AnchorPlacementEngine.setPoint(tipFrame, plan.point, UIParent, "BOTTOMLEFT", plan.x, plan.y)
-    if turned then AnchorPlacementEngine.repairComparisons(tipFrame) end
+    target.sw, target.sh = sw, sh
+    target.comparisonHeight = comparisonHeight
+    if subject then target.subject = subject end
+    target.curDir, target.plan, target.pinnedTopLeft = plan.dir, plan, pinTopLeft
+    -- Native rows can resize between updates or while their size is secret. Pin the visible edges
+    -- so a bottom/right anchor cannot move them before there is another reliable measurement.
+    if pinTopLeft then
+        AnchorPlacementEngine.setPoint(tipFrame, "TOPLEFT", UIParent, "BOTTOMLEFT", plan.l, plan.t)
+    else
+        AnchorPlacementEngine.setPoint(tipFrame, plan.point, UIParent, "BOTTOMLEFT", plan.x, plan.y)
+    end
+    AnchorPlacementEngine.repairComparisons(tipFrame)
 end
 
 cursorDriver:SetScript("OnUpdate", function()
@@ -614,7 +756,7 @@ local function trackCursorTooltip(tipFrame, ownerFrame, anchorCfg)
     local target = activeCursorTarget or lastCursorTarget
     if not target or target.tip ~= tipFrame or target.owner ~= ownerFrame or target.dir ~= dir
         or (target.releasedAt and GetTime() - target.releasedAt > CURSOR_REFILL_GAP) then
-        target = { tip = tipFrame, owner = ownerFrame, dir = dir }
+        target = { tip = tipFrame, owner = ownerFrame, dir = dir, bagSlot = isEzWoWBagSlot(ownerFrame) }
     end
     target.releasedAt = nil
     activeCursorTarget, lastCursorTarget = target, nil
@@ -714,43 +856,108 @@ function AnchorPlacementEngine.followCursorKeepContent(tipFrame, ownerFrame)
 end
 if type(ContainerFrameItemButton_CalculateItemTooltipAnchors) == "function" then
     hooksecurefunc("ContainerFrameItemButton_CalculateItemTooltipAnchors", function(button, tipFrame)
-        if isForbidden(button) or tipFrame ~= GameTooltip then return end
-        local ok, name = pcall(button.GetName, button)
-        name = ok and Kit.Str(name) or nil
-        if not name or not name:find("^EzWoWBagsSlot") then return end
+        if tipFrame ~= GameTooltip or not isEzWoWBagSlot(button) then return end
         AnchorPlacementEngine.followCursorKeepContent(tipFrame, button)
     end)
 end
 
 -----------------------------------------------------------------------------
--- The comparison tooltips: placed again from the main tooltip's final place when they overlap
+-- Comparison cards follow the main card's final position and reserve room for the equipped header.
 -----------------------------------------------------------------------------
 local function ownedBy(c, mainTip)
     return c and not isForbidden(c) and shownTip(c) and ownerOf(c) == mainTip
 end
 
+local function comparisonFrames(mainTip)
+    local okList, list = pcall(function() return mainTip.shoppingTooltips end)
+    if okList and type(list) == "table" and not Kit.IsSecret(list) then return list[1], list[2] end
+end
+
+local function itemGUID(tipFrame)
+    local ok, data = pcall(tipFrame.GetTooltipData, tipFrame)
+    if not ok or type(data) ~= "table" or Kit.IsSecret(data) then return nil end
+    local guid = Kit.Str(data.guid)
+    return guid ~= "" and guid or nil, Kit.Num(data.id)
+end
+
+local function comparisonItemKey(tipFrame)
+    if not tipFrame then return nil end
+    local guid, id = itemGUID(tipFrame)
+    return guid or id
+end
+
+local function visibleComparison(tipFrame, mainTip)
+    return ownedBy(tipFrame, mainTip) and not (gates[tipFrame] and gates[tipFrame].sameItem)
+end
+
+function AnchorPlacementEngine.comparisonHeight(mainTip, checkAnchors)
+    local p, s = comparisonFrames(mainTip)
+    local height, moved = 0, false
+    for _, tipFrame in pairs({ p, s }) do
+        if visibleComparison(tipFrame, mainTip) then
+            local ok, h = pcall(tipFrame.GetHeight, tipFrame)
+            h = ok and Kit.Num(h) or nil
+            if h then height = max(height, h * scaleOf(tipFrame) / scaleOf(mainTip)) end
+            if checkAnchors and applied[tipFrame] and not pointIntact(tipFrame, applied[tipFrame]) then moved = true end
+        end
+    end
+    return height, moved
+end
+
+local function updateSelfComparison(mainTip, tipFrame, mainGUID)
+    if not ownedBy(tipFrame, mainTip) then return end
+    -- Compare instance GUIDs so two copies of one item can still be compared.
+    local duplicate = mainGUID ~= nil and itemGUID(tipFrame) == mainGUID
+    local wasDuplicate = gates[tipFrame] ~= nil and gates[tipFrame].sameItem == true
+    if duplicate ~= wasDuplicate then
+        AnchorPlacementEngine.setGate(tipFrame, "sameItem", duplicate)
+        if duplicate then emptyContent(tipFrame) end
+    end
+end
+
 function AnchorPlacementEngine.repairComparisons(mainTip)
     if type(mainTip) ~= "table" or isForbidden(mainTip) then return end
-    local p, s
-    local okList, list = pcall(function() return mainTip.shoppingTooltips end)
-    if okList and type(list) == "table" and not Kit.IsSecret(list) then p, s = list[1], list[2] end
+    local p, s = comparisonFrames(mainTip)
     if not ownedBy(p, mainTip) then p = nil end
     if not ownedBy(s, mainTip) then s = nil end
+    local omitP = p and gates[p] and gates[p].sameItem
+    local omitS = s and gates[s] and gates[s].sameItem
+    if omitP then p = nil end
+    if omitS then s = nil end
     if not p and not s then return end
     local main = rectIn(mainTip, UIParent)
     local pr, sr = p and rectIn(p, UIParent), s and rectIn(s, UIParent)
-    local okW, sw = pcall(UIParent.GetWidth, UIParent)
-    sw = okW and Kit.Num(sw) or nil
+    local sw, sh = screenFor(UIParent)
     if not main or not sw or (p and not pr) or (s and not sr) then return end
-    local plan = Place.Comparisons({ main = main, p = pr, s = sr, sw = sw })
+    local x, y, target
+    if AnchorPlacementEngine.isFollowing(mainTip) then
+        x, y = cursorFor(UIParent)
+        if activeCursorTarget.bagSlot then target = activeCursorTarget end
+    end
+    local mainKey, pKey, sKey, previous
+    if target then
+        mainKey, pKey, sKey = comparisonItemKey(mainTip), comparisonItemKey(p), comparisonItemKey(s)
+        local saved = target.comparePositions
+        if saved and mainKey and mainKey == saved.mainKey and pKey == saved.pKey and sKey == saved.sKey then
+            previous = saved.cards
+        end
+    end
+    -- The native refresh reanchors the same cards periodically. Reapply the hover's layout after it runs.
+    local plan, layout = Place.Comparisons({ main = main, p = pr, s = sr, sw = sw, sh = sh, x = x, y = y,
+        compact = omitP or omitS, stable = target ~= nil, preferred = target and target.compareLayout,
+        pixel = target and 1 / scaleOf(UIParent), previous = previous })
     if not plan then return end
+    if target then
+        local cards = {}
+        for _, step in ipairs(plan) do cards[step.who] = step end
+        target.compareLayout = layout
+        target.comparePositions = { mainKey = mainKey, pKey = pKey, sKey = sKey, cards = cards }
+    end
     local frames = { main = mainTip, p = p, s = s }
     for _, step in ipairs(plan) do
         local f, rel = frames[step.who], frames[step.rel]
-        if f and rel then
-            f:ClearAllPoints()
-            f:SetPoint(step.point, rel, step.relPoint, 0, 0)
-        end
+        local scale = scaleOf(UIParent) / scaleOf(f)
+        AnchorPlacementEngine.setPoint(f, step.point, rel, step.relPoint, step.x * scale, step.y * scale)
     end
 end
 
@@ -759,7 +966,14 @@ local repairNext = setmetatable({}, weak)
 function AnchorPlacementEngine.flushComparisons()
     local list = repairNext
     repairNext = setmetatable({}, weak)
-    for tipFrame in pairs(list) do AnchorPlacementEngine.repairComparisons(tipFrame) end
+    for tipFrame in pairs(list) do
+        if AnchorPlacementEngine.isFollowing(tipFrame) then AnchorPlacementEngine.refreshCursorTooltipPosition() end
+        AnchorPlacementEngine.repairComparisons(tipFrame)
+    end
+end
+local function queueComparisonRepair(mainTip)
+    repairNext[mainTip] = true
+    Kit.Defer("EzWoW-Tooltip:compare", AnchorPlacementEngine.flushComparisons)
 end
 do
     local manager = _G.TooltipComparisonManager
@@ -767,10 +981,24 @@ do
         hooksecurefunc(manager, "AnchorShoppingTooltips", function(self)
             local ok, mainTip = pcall(function() return self.tooltip end)
             if not ok or type(mainTip) ~= "table" or Kit.IsSecret(mainTip) then mainTip = GameTooltip end
+            if isForbidden(mainTip) then return end
+            local p, s = comparisonFrames(mainTip)
+            local guid = itemGUID(mainTip)
+            updateSelfComparison(mainTip, p, guid)
+            updateSelfComparison(mainTip, s, guid)
+            if AnchorPlacementEngine.isFollowing(mainTip) then AnchorPlacementEngine.refreshCursorTooltipPosition() end
             AnchorPlacementEngine.repairComparisons(mainTip)
-            repairNext[mainTip] = true
-            Kit.Defer("EzWoW-Tooltip:compare", AnchorPlacementEngine.flushComparisons)
+            queueComparisonRepair(mainTip)
         end)
+    end
+    for _, tipFrame in pairs({ _G.ShoppingTooltip1, _G.ShoppingTooltip2, _G.ItemRefShoppingTooltip1, _G.ItemRefShoppingTooltip2 }) do
+        if tipFrame.HookScript then
+            tipFrame:HookScript("OnSizeChanged", function(self)
+                if isForbidden(self) or not shownTip(self) then return end
+                local mainTip = ownerOf(self)
+                if mainTip and not isForbidden(mainTip) then queueComparisonRepair(mainTip) end
+            end)
+        end
     end
 end
 
@@ -943,16 +1171,15 @@ end
 
 -----------------------------------------------------------------------------
 -- Mouse moved out of the game window: the game keeps the cursor's last place, so the frame under it never
--- gets OnLeave and its tooltip stays. A cursor that leaves the window was moving fast and then stops dead
--- (the game no longer gets its moves); a hand that stops slows down first (measured in game: about 60-90
--- per second at a stop, 2,000 and more when leaving). Fast, then still for a moment: the tooltips go
--- transparent until they hide or get another owner. Not while turning the camera, not with a gamepad.
+-- gets OnLeave and its tooltip stays. Require fast movement toward a screen edge before treating
+-- unchanged coordinates as a window exit. A quick move between bag slots can stop just as abruptly.
 -- The watch runs only while the GameTooltip is shown.
 -----------------------------------------------------------------------------
 do
-    local LEAVE_SPEED = 1000    -- cursor units per second (the screen is 768 high in them)
+    local LEAVE_SPEED = 1000    -- cursor pixels per second
     local STILL_TIME = 0.3      -- seconds without a move
-    local lastX, lastY
+    local EDGE_ROOM = 32        -- UI units; the final sample can be short of the actual edge
+    local lastX, lastY, dx, dy
     local speed, sinceMove, done = 0, 0, false
     local leftSet = false
     local LEAVE_TIPS = {}
@@ -982,12 +1209,11 @@ do
         sinceMove = sinceMove + (Kit.Num(elapsed) or 0)
         if x ~= lastX or y ~= lastY then
             if lastX then
-                local dx, dy = x - lastX, y - lastY
+                dx, dy = x - lastX, y - lastY
                 speed = math.sqrt(dx * dx + dy * dy) / math.max(sinceMove, 0.001)
             end
             lastX, lastY, sinceMove, done = x, y, 0, false
-            -- (a move after a leave: the cursor is in the window - back, or a fast hand that stopped dead
-            --  on the same button: its tooltip shows again)
+            -- Movement after a leave restores the tooltip if it still belongs to the current hover.
             if leftSet then
                 leftSet = false
                 for _, tipFrame in ipairs(LEAVE_TIPS) do AnchorPlacementEngine.setGate(tipFrame, "left", nil) end
@@ -996,7 +1222,12 @@ do
         end
         if done or sinceMove < STILL_TIME then return end
         done = true
-        if speed >= LEAVE_SPEED then
+        if speed < LEAVE_SPEED then return end
+        local ux, uy = cursorFor(UIParent)
+        local sw, sh = screenFor(UIParent)
+        if not ux or not sw then return end
+        if (dx < 0 and ux <= EDGE_ROOM) or (dx > 0 and ux >= sw - EDGE_ROOM)
+            or (dy < 0 and uy <= EDGE_ROOM) or (dy > 0 and uy >= sh - EDGE_ROOM) then
             leftSet = true
             pcall(AnchorPlacementEngine.leftWindow)
         end
@@ -1031,8 +1262,13 @@ do
     local REFILL_GAP = 0.25        -- hidden and filled again for the same owner within this: a refill
     local OPEN_BEFORE = 0.1        -- a refill this close to the end of the wait takes this addon's lines
     local LATE_FILL = 0.25         -- longest extra wait for that refill (the game refills every 0.2 s)
+    local ITEM_LOAD_WAIT = 1.0     -- bounded wait for the game's first real item rows
+    local SET_LOAD_WAIT = 0.42     -- two opportunities for a set tooltip to refill with complete data
+    local LAYOUT_QUIET = 0.045
+    local LAYOUT_WAIT = 0.16
     local wait = nil               -- { owner, since, refills, open } while the tooltip waits
     local shownOwner, hiddenAt = nil, 0
+    local expiredItemOwner, expiredItemKey
     local skipOwner = nil
     local held = {}                -- tooltip -> { { signal, count, args... }, ... } (latest per signal)
     local driver = CreateFrame("Frame")
@@ -1093,6 +1329,55 @@ do
         return ok and type(fn) == "function"
     end
 
+    local function beginWait(owner, now, delay)
+        wait = { owner = owner, since = now, refills = ownerRefills(owner) }
+        if wait.refills and delay <= OPEN_BEFORE then wait.open = true end
+        shownOwner = nil
+        setAlpha(0)
+        driver:Show()
+    end
+
+    EventDispatcher:attachTrigger("tooltip:fill", function(_, tipFrame, kind, data)
+        if tipFrame ~= GameTooltip then return end
+        local owner = ownerOf(tipFrame)
+        local target = activeCursorTarget
+        if target and target.tip == tipFrame and target.owner == owner then
+            target.stableEdges = kind == "unit" or kind == "spell" or (kind == "item" and not target.bagSlot)
+        end
+        local previous = worldSubject
+        local world = isWorldOwner(owner) and not isForbidden(tipFrame) and not isForbidden(owner)
+        if world and kind == "unit" then
+            local guid = type(data) == "table" and not Kit.IsSecret(data) and Kit.Str(data.guid) or nil
+            if guid and guid ~= "" then
+                worldUnitGUID, worldSubject = guid, "unit:" .. guid
+            elseif not worldUnitGUID then
+                worldSubject = nil
+            end
+        elseif world and kind == "object" then
+            local id = type(data) == "table" and not Kit.IsSecret(data) and Kit.Num(data.id) or nil
+            local line = _G.GameTooltipTextLeft1
+            local ok, text = Kit.SafeCall(line and line.GetText, line)
+            local title = ok and Kit.Str(text)
+            worldUnitGUID = nil
+            worldSubject = title and title ~= "" and ("object:" .. title) or id and id > 0 and ("object:" .. id) or nil
+        else
+            worldUnitGUID, worldSubject = nil, nil
+        end
+        -- World tooltips share UIParent even when the pointer crosses to another unit or object.
+        local delay = TooltipEngine.ShowDelay()
+        if worldSubject and worldSubject ~= previous and delay > 0 then
+            if not wait or wait.owner ~= owner or (wait.subject and wait.subject ~= worldSubject) then
+                wipe(held)
+                beginWait(owner, GetTime(), delay)
+            end
+        end
+        if wait and wait.owner == owner then
+            wait.unit = kind == "unit"
+            wait.settling = wait.unit or kind == "item" or kind == "object" or kind == "spell"
+            wait.subject = worldSubject
+        end
+    end)
+
     -- lines still held from a fill that was not refilled since the hold ended
     local function heldLeft()
         for _, tipFrame in ipairs(DELAY_TIPS) do
@@ -1101,24 +1386,63 @@ do
         return false
     end
 
-    function AnchorPlacementEngine.revealWaitingTooltip()
-        if not wait then return end
-        local owner = wait.owner
-        release()
-        shownOwner = owner
+    local function applyHeldSignals()
+        wait.open = true
         local list = {}
         for _, tipFrame in ipairs(DELAY_TIPS) do
             if held[tipFrame] and tipFrame:IsShown() then list[#list + 1] = { tipFrame, held[tipFrame] } end
         end
         wipe(held)
+        local block = ns.Block
         for _, entry in ipairs(list) do
+            local before = block and block.Get(entry[1])
+            local oldWidth = before and before.ourMin
             for _, rec in ipairs(entry[2]) do
                 pcall(EventDispatcher.trigger, EventDispatcher, rec[1], unpack(rec, 3, rec[2] + 2))
             end
+            local after = block and block.Get(entry[1])
+            if after and after.active and after.ourMin ~= oldWidth then block.Relayout(after, true) end
         end
-        -- (its first visible frame: placed for the size it has with the lines that just went on)
+    end
+
+    local function noteWaitLayout(current, now)
+        local w, h = sizeOf(GameTooltip)
+        if not current.layoutStable or w ~= current.width or h ~= current.height then
+            current.width, current.height, current.layoutStable = w, h, now
+        end
+    end
+
+    function AnchorPlacementEngine.revealWaitingTooltip(now)
+        local current = wait
+        if not current then return end
+        if not current.prepared then
+            applyHeldSignals()
+            if wait ~= current then return end
+            current.prepared = true
+        end
+        if current.settling or current.loading then
+            current.layoutStarted = current.layoutStarted or now
+            -- Held rows can change the measured size as they are added.
+            noteWaitLayout(current, now)
+            if now - current.layoutStable < LAYOUT_QUIET and now - current.layoutStarted < LAYOUT_WAIT then return end
+        end
         local follows, refresh = AnchorPlacementEngine.isFollowing, AnchorPlacementEngine.refreshCursorTooltipPosition
-        if follows and refresh and follows(GameTooltip) then pcall(refresh) end
+        if follows and refresh and follows(GameTooltip) then
+            pcall(refresh, true)
+        else
+            AnchorPlacementEngine.repairComparisons(GameTooltip)
+        end
+        shownOwner = current.owner
+        release()
+        local block = ns.Block
+        if block then
+            for _, tipFrame in ipairs(DELAY_TIPS) do
+                local st = block.Get(tipFrame)
+                if st and shownTip(tipFrame) then block.NoteSeen(st) end
+            end
+        end
+        local model = current.unit and ns.UnitModelPreviewer
+        if model and model.syncModelAlpha then model.syncModelAlpha() end
     end
 
     -- EventDispatcher:trigger asks here for the info signals (tooltip:item / spell / unit)
@@ -1148,8 +1472,15 @@ do
     hooksecurefunc(GameTooltip, "SetOwner", function(tipFrame, ownerFrame)
         if internalOwnerLock then return end
         local delay = TooltipEngine.ShowDelay()
-        if delay <= 0 or AnchorPlacementEngine.isFrameForbidden(tipFrame) or AnchorPlacementEngine.isFrameForbidden(ownerFrame) then
+        if AnchorPlacementEngine.isFrameForbidden(tipFrame) or AnchorPlacementEngine.isFrameForbidden(ownerFrame) then
             if wait then release() end
+            return
+        end
+        if delay <= 0 then
+            if wait and (wait.owner ~= ownerFrame or not (wait.loading or wait.loadingSet)) then release() end
+            if shownOwner ~= ownerFrame or GetTime() - hiddenAt >= REFILL_GAP and not tipFrame:IsShown() then
+                shownOwner = nil
+            end
             return
         end
         if ownerFrame ~= nil and ownerFrame == skipOwner then
@@ -1167,13 +1498,23 @@ do
             return
         end
         if refill and not wait and shownOwner == ownerFrame then return end  -- already shown: stays
-        wait = { owner = ownerFrame, since = now, refills = ownerRefills(ownerFrame) }
-        -- a short wait: already the first fill adds the lines
-        if wait.refills and delay <= OPEN_BEFORE then wait.open = true end
-        shownOwner = nil
-        setAlpha(0)
-        driver:Show()
+        beginWait(ownerFrame, now, delay)
     end)
+
+    -- Several links can share a chat frame. Identify a cold item independently of its owner, and
+    -- remember its timeout so native refills of an unavailable item do not start the wait again.
+    local function loadingItemKey(tipFrame)
+        local ok, info = Kit.SafeCall(tipFrame.GetPrimaryTooltipInfo, tipFrame)
+        if ok and not Kit.IsSecret(info) and type(info) == "table" and Kit.Str(info.getterName) == "GetHyperlink" then
+            local args = info.getterArgs
+            if not Kit.IsSecret(args) and type(args) == "table" then
+                local link = Kit.Str(args[1])
+                if link then return link end
+            end
+        end
+        local guid, id = itemGUID(tipFrame)
+        return guid or id
+    end
 
     -- while the tooltip waits, every way the game shows a tooltip or gives it an owner keeps it at alpha 0
     -- (2026-11-26, user video: the comparison tooltips are given an owner and shown with SetShown at each
@@ -1182,11 +1523,44 @@ do
     local function keepHidden(self)
         if wait then pcall(self.SetAlpha, self, 0) end
     end
+    local function beforeDisplay(self)
+        if self == GameTooltip and shownTip(self) then
+            local owner = ownerOf(self)
+            local target = activeCursorTarget
+            -- A native refill can write the default anchor again before Show. Correct it in this
+            -- call, before drawing, and keep the existing per-frame check for later native writes.
+            if target and target.tip == self and target.owner == owner and target.stableEdges and not isForbidden(self) then
+                AnchorPlacementEngine.refreshCursorTooltipPosition()
+            end
+            local loading = TooltipEngine.IsItemLoading and TooltipEngine.IsItemLoading(self)
+            local loadingSet = TooltipEngine.IsSetLoading and TooltipEngine.IsSetLoading(self)
+            if loading or loadingSet then
+                local key = loading and loadingItemKey(self) or nil
+                local expired = loading and owner == expiredItemOwner and key == expiredItemKey
+                local differentItem = wait and wait.owner == owner and wait.loading and key ~= nil
+                    and wait.loadingKey ~= nil and key ~= wait.loadingKey
+                if owner and (differentItem or (not wait and (loading and not expired or loadingSet and shownOwner ~= owner))) then
+                    beginWait(owner, GetTime(), 0)
+                end
+                if wait then
+                    wait.loading = wait.loading or loading
+                    wait.loadingKey = key or wait.loadingKey
+                    wait.loadingSet = wait.loadingSet or loadingSet
+                end
+            else
+                expiredItemOwner, expiredItemKey = nil, nil
+                if not wait then shownOwner = owner end
+            end
+        end
+        keepHidden(self)
+    end
     for _, tipFrame in ipairs(DELAY_TIPS) do
         if tipFrame then
             -- a fill of the tooltip from the game's code may show it with full alpha
             for _, method in ipairs({ "Show", "SetShown", "SetOwner" }) do
-                if type(tipFrame[method]) == "function" then hooksecurefunc(tipFrame, method, keepHidden) end
+                if type(tipFrame[method]) == "function" then
+                    hooksecurefunc(tipFrame, method, method == "SetOwner" and keepHidden or beforeDisplay)
+                end
             end
             if tipFrame.HasScript and tipFrame.HookScript and tipFrame:HasScript("OnShow") then
                 tipFrame:HookScript("OnShow", keepHidden)
@@ -1216,12 +1590,22 @@ do
             return
         end
         setAlpha(0)
-        local waited, delay = GetTime() - wait.since, TooltipEngine.ShowDelay()
+        local now = GetTime()
+        -- Count a stable native layout during the configured hover delay too.
+        if wait.settling or wait.loading then noteWaitLayout(wait, now) end
+        local waited, delay = now - wait.since, TooltipEngine.ShowDelay()
         if waited >= delay then
+            local loading = TooltipEngine.IsItemLoading
+            if wait.loading and loading and loading(GameTooltip) then
+                if waited < ITEM_LOAD_WAIT then return end
+                expiredItemOwner, expiredItemKey = wait.owner, wait.loadingKey
+            end
+            local loadingSet = TooltipEngine.IsSetLoading
+            if wait.loadingSet and loadingSet and loadingSet(GameTooltip) and waited < SET_LOAD_WAIT then return end
             -- a tooltip the game fills again waits for that fill (held lines would go below the rows
             -- the game and other addons add after them, and move back up at its next fill)
             if wait.refills and heldLeft() and waited < delay + LATE_FILL then return end
-            AnchorPlacementEngine.revealWaitingTooltip()
+            AnchorPlacementEngine.revealWaitingTooltip(now)
         end
     end)
 end

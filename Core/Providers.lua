@@ -15,7 +15,8 @@
 --             ready() -> false while its tables are being made, has(ctx) -> number of rows it will have
 --             (a "loading" place for that many rows while it is not ready), prepare(pause) (makes its
 --             tables in the background, Kit.Job: call pause() often), version() -> changes when its data
---             changed (cached rows are worked out again), enabled() -> its option, placeholder(ctx) ->
+--             changed (cached rows are worked out again), contextVersion(ctx) -> version for one context,
+--             enabled() -> its option, placeholder(ctx) ->
 --             the text of its "loading" row (and, second, a text as wide as its answer will be: the block
 --             keeps that width from the start, so the answer does not widen the tooltip), budgetMs
 --             (default 2), combatSafe (false: in combat its rows
@@ -227,8 +228,13 @@ function Providers.HasOn(prefix, slot)
 end
 
 -- the version of a provider's data (cached rows of another version are worked out again)
-local function versionOf(e)
+local function versionOf(e, ctx)
+    local contextVersion = field(e.spec, "contextVersion")
     local v = field(e.spec, "version")
+    if type(contextVersion) == "function" then
+        local ok, r = Kit.SafeCall(contextVersion, ctx)
+        if ok and Kit.Str(r) then v = r end
+    end
     if type(v) == "function" then
         local ok, r = Kit.SafeCall(v)
         v = ok and r or nil
@@ -400,9 +406,15 @@ end
 
 local function queueAsync(e, ctx, key, ver)
     local k = e.id .. "\1" .. key
-    if asyncKeys[k] then return end
-    asyncKeys[k] = true
-    asyncQueue[#asyncQueue + 1] = { e = e, ctx = ctx, cacheKey = key, ver = ver, key = k }
+    local queued = asyncKeys[k]
+    if queued then
+        -- A native refill may already have supplied the rows that the queued context lacked.
+        queued.ctx, queued.ver = ctx, ver
+        return
+    end
+    local job = { e = e, ctx = ctx, cacheKey = key, ver = ver, key = k }
+    asyncKeys[k] = job
+    asyncQueue[#asyncQueue + 1] = job
     if not Kit.JobBusy("EzWoW-Tooltip:async") then
         Kit.Job("EzWoW-Tooltip:async", asyncJob, { budget = 3, combatBudget = 1 })
     end
@@ -485,7 +497,7 @@ function Providers.Run(e, ctx)
     if failed or (field(e.spec, "enabled") ~= nil and Kit.Bool(on) == false) then return "off" end
     local ready = call(e, "ready", ctx)
     if field(e.spec, "ready") ~= nil and Kit.Bool(ready) ~= true then return settle(e, ctx, "notready") end
-    local key, ver = cacheKey(ctx), versionOf(e)
+    local key, ver = cacheKey(ctx), versionOf(e, ctx)
     local hit = e.cache[key]
     if hit and hit.ver == ver then return settle(e, ctx, hit.state, hit.rows) end
     if e.async or (not e.combatSafe and Kit.InCombat()) then
@@ -536,6 +548,38 @@ function Providers.Placeholder(e, ctx)
     return { text = "|cff8398A6" .. loading .. "|r", r = 1, g = 1, b = 1, placeholder = true }
 end
 
+-- Native and background updates can briefly return no item row between two real answers.
+-- Keep a confirmed row for the current hover while the provider is still resolving it.
+local function stableItemRow(answer, e, ctx, hover, state, rows)
+    local known = answer[e.id]
+    if state == "rows" and (not known or rows ~= known.rows) and not loadingIn(rows) then
+        answer[e.id] = { rows = rows }
+        return state, rows
+    end
+    if not known then return state, rows end
+    if state == "rows" or state == "pending" or state == "notready" then
+        known.emptyCheck = nil
+        return "rows", known.rows
+    end
+    if state == "none" then
+        local check = known.emptyCheck
+        if not check then
+            check = {}
+            known.emptyCheck = check
+            C_Timer.After(0.25, function()
+                if hover.itemAnswers ~= answer or answer[e.id] ~= known or known.emptyCheck ~= check then return end
+                check.elapsed = true
+                local block = ns.Block
+                local display = block and block.Get(ctx.tip)
+                if display and display.hover == hover then block.Refresh(ctx.tip) end
+            end)
+        end
+        if not check.elapsed then return "rows", known.rows end
+    end
+    answer[e.id] = nil
+    return state, rows
+end
+
 -- Every row of one fill, in slot order, for the hover `hover` ({ slots = {}, covers = nil }).
 -- -> rows (may be empty), and true when a place still waits for its rows
 function Providers.Compose(ctx, hover)
@@ -571,6 +615,13 @@ function Providers.Compose(ctx, hover)
         end
     end
     local waiting = false
+    local itemAnswers
+    if ctx.kind == "item" then
+        if not hover.itemAnswers or hover.itemAnswers.shift ~= ctx.shift then
+            hover.itemAnswers = { shift = ctx.shift }
+        end
+        itemAnswers = hover.itemAnswers
+    end
     for _, e in ipairs(l) do
         local state, rows
         if e.builtin and type(e.slot) == "string" and hover.covers[e.slot] then
@@ -579,6 +630,9 @@ function Providers.Compose(ctx, hover)
             state, rows = results[e][1], results[e][2]
         else
             state, rows = Providers.Run(e, ctx)
+        end
+        if itemAnswers and not e.growOnce then
+            state, rows = stableItemRow(itemAnswers, e, ctx, hover, state, rows)
         end
         local reserved = hover.slots[e.id]
         if e.growOnce then

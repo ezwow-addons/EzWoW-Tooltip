@@ -889,6 +889,8 @@ end
 -- Free text stored in the source data (vendor kinds, gathering notes, some drop notes) is written in
 -- Korean. On other languages the common ones are shown in English and the rest is left out.
 local DATA_TEXT_EN = {
+    ["하이잘 정상"] = "Hyjal Summit", ["지하 심굴"] = "Barrow Deeps",
+    ["잃어버린 시간의 대대"] = "Time-Lost Battalion",
     ["일반몹"] = "Trash mobs", ["모든 보스"] = "All bosses", ["월드 보스"] = "World bosses",
     ["전 지역"] = "All zones", ["고레벨 지역"] = "High-level zones", ["직업 기술 도서"] = "Class books",
     ["몬스터 및 보스 드랍"] = "Monsters and bosses", ["인간형 몬스터 드랍"] = "Humanoids",

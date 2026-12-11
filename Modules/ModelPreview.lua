@@ -129,11 +129,22 @@ end
 
 -- the tooltip's data is the unit the model shows (a refill of it is under way or done)
 function UnitModelPreviewer.showsModelUnit(tipFrame)
-    if not activeModelGUID or type(tipFrame.GetPrimaryTooltipData) ~= "function" then return false end
+    if not activeModelGUID or type(tipFrame.GetPrimaryTooltipData) ~= "function" then return nil end
     local ok, data = pcall(tipFrame.GetPrimaryTooltipData, tipFrame)
-    if not ok or type(data) ~= "table" or PlatformBridge.issecret(data) then return false end
+    if not ok or PlatformBridge.issecret(data) then return nil end
+    if type(data) ~= "table" then
+        -- A Show before the game has refilled any rows is inconclusive. Written lines with no
+        -- primary data are a separate tooltip and must not inherit the creature's model.
+        local okLines, lines = pcall(tipFrame.NumLines, tipFrame)
+        if okLines and (Kit.Num(lines) or 0) > 0 then return false end
+        return nil
+    end
     local okG, guid = pcall(function() return data.guid end)
-    return okG and nosecret(guid) == activeModelGUID
+    guid = okG and Kit.Str(guid) or nil
+    if guid and guid ~= "" then return guid == activeModelGUID end
+    local unitType = Enum and Enum.TooltipDataType and Enum.TooltipDataType.Unit
+    local dataType = Kit.Num(data.type)
+    if unitType ~= nil and dataType ~= nil and dataType ~= unitType then return false end
 end
 
 function UnitModelPreviewer.preparePreviewWidgets()
@@ -166,7 +177,7 @@ function UnitModelPreviewer.preparePreviewWidgets()
             if inLayoutSync then return end
             -- (cleared and shown with another thing than the unit: gone before its first frame; another addon's
             -- Show in the middle of the unit's refill keeps it)
-            if clearPending and tipFrame == activeOwnerTooltip and not UnitModelPreviewer.showsModelUnit(tipFrame) then
+            if clearPending and tipFrame == activeOwnerTooltip and UnitModelPreviewer.showsModelUnit(tipFrame) == false then
                 UnitModelPreviewer.dismissPreviewWidget()
                 return
             end

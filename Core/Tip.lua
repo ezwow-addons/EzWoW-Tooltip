@@ -196,7 +196,7 @@ function Tip.OnPostCall(typeKey, tipFrame, data)
     if primary == true then prefetch(Tip.KINDS[typeKey], data) end
     -- (what the tooltip shows now, for the parts that leave with another kind: the unit's model card; never
     -- held by the show delay)
-    Kit.SafeCall(bus.trigger, bus, "tooltip:fill", tipFrame, Tip.KINDS[typeKey])
+    Kit.SafeCall(bus.trigger, bus, "tooltip:fill", tipFrame, Tip.KINDS[typeKey], primary == true and data or nil)
     local list = legacy[typeKey]
     if list then
         for i = 1, #list do Kit.SafeCall(list[i], tipFrame, data) end
