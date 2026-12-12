@@ -495,60 +495,8 @@ U.Provide({
     end,
 })
 
--- the dungeon / zone collection of the place the creature lives (counted in the background by the item
--- side: Modules/SourceAndCollection.lua); a "loading" place until the first count of that place is done
-local zoneWatch = {}
-local function watchZone(loc, subject)
-    if zoneWatch[loc] or not (C_Timer and C_Timer.After) then return end
-    zoneWatch[loc] = 0
-    local function poll()
-        local tries = zoneWatch[loc]
-        if not tries then return end
-        zoneWatch[loc] = tries + 1
-        local ok, _, _, pending = pcall(addon.GetZoneCollectionSummary, loc)
-        if (ok and not pending) or tries >= 40 then
-            zoneWatch[loc] = nil
-            if ns.Block then ns.Block.RefreshSubject(subject) end
-            return
-        end
-        C_Timer.After(0.25, poll)
-    end
-    C_Timer.After(0.25, poll)
-end
-
-U.Provide({
-    key = "dungeon", kinds = "unit", slot = "dungeon",
-    enabled = function() return U.On(false, "showNpcTracking") end,
-    has = function() return 1 end,
-    version = U.Version,
-    placeholder = function(ctx)
-        local loc = ctx.zoneLoc
-        local lbl = (loc and loc < 0) and U.EL("instCollect") or U.EL("zoneCollect")
-        return TAGS.zone .. "|cff" .. U.MUTED .. lbl .. ":|r |cff8398A6" .. U.EL("zcLoading") .. "|r"
-    end,
-    rows = function(ctx)
-        local unit, npcID = onGameNpc(ctx)
-        if not unit or type(addon.GetZoneCollectionSummary) ~= "function" then return nil end
-        local info = Rows.NpcInfo(npcID)
-        local loc = info and info.loc
-        if (not loc or loc == 0) and C_Map and C_Map.GetBestMapForUnit then loc = U.Num(C_Map.GetBestMapForUnit, "player") end
-        if not loc or loc == 0 then return nil end
-        -- a zone's count only next to the creature's own drops / quests; a dungeon's always
-        if loc > 0 and not (info and Rows.TrackText(info)) then return nil end
-        ctx.zoneLoc = loc
-        local ok, summary, _, pending = pcall(addon.GetZoneCollectionSummary, loc)
-        if not ok then return nil end
-        if summary then
-            local lbl = loc < 0 and U.EL("instCollect") or U.EL("zoneCollect")
-            return { { text = TAGS.zone .. "|cff" .. U.MUTED .. lbl .. ":|r " .. summary, r = 1, g = 1, b = 1 } }
-        end
-        if pending then
-            watchZone(loc, ctx.subject)
-            return PENDING
-        end
-        return nil
-    end,
-})
+-- (no dungeon / zone collection row on creatures: 2026-12-12 user, not needed. It kept a loading place on
+-- every creature tooltip and filled it in after the tooltip showed.)
 
 -----------------------------------------------------------------------------
 -- Skinning (a dead creature that can be skinned) and the NPC's ID

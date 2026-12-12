@@ -26,7 +26,7 @@ ns.CardThemeRenderer = CardThemeRenderer
 
 local WHITE = "Interface\\Buttons\\WHITE8X8"
 local HEADER_HEIGHT = 28
-local BAND_GAP = 4          -- between the bottom of row 1 and the band's accent rule
+local BAND_GAP = 3
 local BAND_MAX = 96
 local BRACKET_LEN = 10
 
@@ -98,15 +98,16 @@ end
 -- header band (band + gloss + accent rule): only our own textures are anchored
 function CardThemeRenderer.anchorBand(tip, card)
     local e = card.edgeSize
-    local h = card.bandHeight or HEADER_HEIGHT
+    local h = math.max(e + 1, card.bandHeight or HEADER_HEIGHT)
+    local left = math.max(e, card.bandInset or 0)
     card.band:ClearAllPoints()
-    card.band:SetPoint("TOPLEFT", tip, "TOPLEFT", e, -e)
+    card.band:SetPoint("TOPLEFT", tip, "TOPLEFT", left, -e)
     card.band:SetPoint("BOTTOMRIGHT", tip, "TOPRIGHT", -e, -h)
     card.bandRule:ClearAllPoints()
-    card.bandRule:SetPoint("TOPLEFT", tip, "TOPLEFT", 6, -h)
+    card.bandRule:SetPoint("TOPLEFT", tip, "TOPLEFT", math.max(left, 6), -h)
     card.bandRule:SetPoint("TOPRIGHT", tip, "TOPRIGHT", -6, -h)
     card.glossTex:ClearAllPoints()
-    card.glossTex:SetPoint("TOPLEFT", tip, "TOPLEFT", e, -e)
+    card.glossTex:SetPoint("TOPLEFT", tip, "TOPLEFT", left, -e)
     card.glossTex:SetPoint("BOTTOMRIGHT", tip, "TOPRIGHT", -e, -h)
 end
 
@@ -123,31 +124,46 @@ function CardThemeRenderer.layoutCard(tip, card)
     card.topBar:SetPoint("TOPRIGHT", tip, "TOPRIGHT", -e, -e)
 end
 
--- Height of the header band: the tooltip's top to the bottom of row 1 (the game's row: its size may be
--- secret, then the default height stays).
+local function visibleEdge(line, edge)
+    if not line then return nil end
+    local ok, shown = Kit.SafeCall(line.IsShown, line)
+    if ok and Kit.Bool(shown) == true then
+        local measured, value = Kit.SafeCall(line[edge], line)
+        return measured and Kit.Num(value) or nil
+    end
+end
+
+-- Keep the title rule in the gap between rows. When the game reports no gap,
+-- tint only the title area and omit the rule.
 function CardThemeRenderer.measureBand(tip)
     local name = Kit.Str(tip.GetName and tip:GetName())
-    local line1 = name and _G[name .. "TextLeft1"]
-    if not line1 or not line1.GetBottom then return nil end
-    local okShown, isShown = pcall(line1.IsShown, line1)
-    if not okShown or Kit.Bool(isShown) ~= true then return nil end
-    local ok, top, bottom = pcall(function() return tip:GetTop(), line1:GetBottom() end)
-    top, bottom = ok and Kit.Num(top) or nil, ok and Kit.Num(bottom) or nil
-    if not top or not bottom then return nil end
-    local h = math.floor(top - bottom + BAND_GAP + 0.5)
-    if h < HEADER_HEIGHT then h = HEADER_HEIGHT end
-    if h > BAND_MAX then h = BAND_MAX end
-    return h
+    local ok, top = Kit.SafeCall(tip.GetTop, tip)
+    top = ok and Kit.Num(top) or nil
+    if not top or not name or name == "" then return HEADER_HEIGHT, false end
+    local bottom = visibleEdge(_G[name .. "TextLeft1"], "GetBottom")
+    if not bottom then return HEADER_HEIGHT, false end
+    local rightBottom = visibleEdge(_G[name .. "TextRight1"], "GetBottom")
+    if rightBottom then bottom = math.min(bottom, rightBottom) end
+    local depth = math.max(1, math.ceil(top - bottom))
+    local nextTop = math.max(visibleEdge(_G[name .. "TextLeft2"], "GetTop") or -math.huge,
+        visibleEdge(_G[name .. "TextRight2"], "GetTop") or -math.huge)
+    local limit = math.floor(top - nextTop - 1)
+    local h = math.min(depth + BAND_GAP, BAND_MAX, limit)
+    return math.max(1, h), h > depth
 end
 
 function CardThemeRenderer.refreshBand(tip)
     local card = tip and tooltipCards[tip]
     if not card then return end
-    local h = CardThemeRenderer.measureBand(tip) or HEADER_HEIGHT
-    if h ~= card.bandHeight then
-        card.bandHeight = h
+    local h, rule = CardThemeRenderer.measureBand(tip)
+    local model = ns.UnitModelPreviewer
+    local inset = model and model.HeaderInset and model.HeaderInset(tip) or 0
+    if h ~= card.bandHeight or inset ~= card.bandInset then
+        card.bandHeight, card.bandInset = h, inset
         CardThemeRenderer.anchorBand(tip, card)
     end
+    card.bandHasRule = rule
+    setShown(card.bandRule, card.mode ~= "default" and rule)
 end
 
 -- row 1 gets its final size on the next layout pass: measured again once next frame (one pass for all)
@@ -159,6 +175,13 @@ function CardThemeRenderer.flushBands()
         local ok, isShown = pcall(tip.IsShown, tip)
         if ok and Kit.Bool(isShown) then CardThemeRenderer.refreshBand(tip) end
     end
+end
+
+-- measured again next frame (Core/Block.lua after it drew: the rows can move with no size change)
+function CardThemeRenderer.QueueBand(tip)
+    if not tip or not tooltipCards[tip] then return end
+    bandNext[tip] = true
+    Kit.Defer("EzWoW-Tooltip:band", CardThemeRenderer.flushBands)
 end
 
 local function sameColor(a, b)
@@ -196,10 +219,22 @@ function CardThemeRenderer.paintCard(tip, card)
         edge:SetVertexColor(ec[1], ec[2], ec[3], ec[4] or 1)
         setShown(edge, angular)
     end
-    for _, piece in ipairs(card.brackets) do setShown(piece, angular) end
+    -- (one colour for the card: the corner marks and the top bar take the border's colour when the fill gave
+    -- one - item quality, class, reaction; with the plain border they keep the EzWoW green. 2026-12-12 user
+    -- screenshot: a blue border with green corners)
+    local mark = PAL.accent
+    local g = CardThemeRenderer.savedDB()
+    local plain = g and type(g.borderColor) == "table" and sameColor(ec, { g.borderColor[1], g.borderColor[2],
+        g.borderColor[3], g.borderColor[4] or 1 })
+    if not plain and ec[1] and ec[2] and ec[3] then mark = ec end
+    for _, piece in ipairs(card.brackets) do
+        piece:SetVertexColor(mark[1], mark[2], mark[3], 0.95)
+        setShown(piece, angular)
+    end
+    card.topBar:SetVertexColor(mark[1], mark[2], mark[3], 0.95)
     setShown(card.topBar, angular)
     setShown(card.band, angular)
-    setShown(card.bandRule, angular)
+    setShown(card.bandRule, angular and card.bandHasRule == true)
     setShown(card.glossTex, glossWanted(tip, card))
     CardThemeRenderer.assignNativeVisible(tip, not angular)
     if not angular and tip.NineSlice and tip.NineSlice.SetBorderColor then

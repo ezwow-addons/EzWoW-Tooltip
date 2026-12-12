@@ -32,6 +32,13 @@ local activeOwner = nil          -- the tooltip's owner when the unit came (anot
 local activeModelGUID = nil
 local clearPending = false       -- the tooltip was cleared: the card goes next frame unless the same unit came back
 local inLayoutSync = false
+
+function UnitModelPreviewer.HeaderInset(tipFrame)
+    if activeOwnerTooltip == tipFrame and previewContainer and previewContainer:IsShown() then
+        return PREVIEW_PADDING
+    end
+    return 0
+end
 local modelAlpha = nil           -- the model's own alpha as last set (nil: set it again)
 
 -- A 3D model is drawn whatever alpha its frames have: the tooltip went transparent (the mouse left the unit, the
@@ -210,6 +217,8 @@ function UnitModelPreviewer.layoutPreviewInTooltip(tipFrame)
 
         -- 3. (a client without a left padding: the lines move into a column right of the model)
         AlignTooltipTextColumn(tipFrame, EDGE_INSET_LEFT + PREVIEW_PADDING)
+        local card = ns.CardThemeRenderer
+        if card and card.QueueBand then card.QueueBand(tipFrame) end
     end)
 end
 
@@ -229,6 +238,8 @@ function UnitModelPreviewer.dismissPreviewWidget()
         runLayoutSync(function()
             AlignTooltipTextColumn(tipFrame, 10)
             UnitModelPreviewer.refreshTooltipPadding(tipFrame, 0)
+            local card = ns.CardThemeRenderer
+            if card and card.QueueBand then card.QueueBand(tipFrame) end
         end)
     end
     activeOwnerTooltip = nil

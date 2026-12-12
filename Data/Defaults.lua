@@ -2,7 +2,7 @@
 -- Key names match earlier releases so saved settings keep working.
 
 local addon = EzWoW_Tooltip
-local PANEL_BG = { 18/255, 24/255, 31/255, 0.92 }
+local PANEL_BG = { 18/255, 24/255, 31/255, 0.97 }
 
 local function anchor(position, extra)
     local t = {
@@ -42,6 +42,7 @@ addon.db = {
         fadeOut           = false,
         closeOnWindowLeave = true,     -- close tooltips when the mouse leaves the game window
         hoverDelay        = 0.1,       -- seconds the mouse rests on a thing before its tooltip shows (0 = at once)
+        groupHeadings     = true,      -- small headings over the item rows' groups (info / source / value)
         skinMoreFrames    = true,
         hideIssueReport   = true,       -- runs only while EzWoW-ErrorCatcher is not loaded
         showGatherSkill   = true,

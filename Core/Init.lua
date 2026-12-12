@@ -87,6 +87,21 @@ Settings.STEPS = {
         if gen.fadeOut ~= nil then gen.fadeOut = false end
         return true
     end,
+    -- 4: the card's background was 0.92 opaque and the window behind showed through (2026-12-12 user
+    --    screenshot): the old default becomes 0.97; a value the player chose stays
+    [4] = function(db)
+        local function lift(c, key)
+            if type(c) == "table" and type(c[key]) == "number" and math.abs(c[key] - 0.92) < 0.001 then c[key] = 0.97 end
+        end
+        if type(db.general) == "table" then lift(db.general.background, 4) end
+        if type(db.spell) == "table" then lift(db.spell.background, 4) end
+        if type(db.unit) == "table" then
+            for _, who in ipairs({ "player", "npc" }) do
+                if type(db.unit[who]) == "table" then lift(db.unit[who].background, "alpha") end
+            end
+        end
+        return true
+    end,
 }
 
 -- settings keys only: price, caster and window data stay in the account table

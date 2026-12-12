@@ -996,7 +996,8 @@ function DropSourceInspector.composeSingleSourceRecord(recordItem, acc)
             targetName = DropSourceInspector.determineObjectName(extraID)
         end
         if targetName then
-            return format("|cffC9A4EF[%s]|r |cffEDF4F7%s|r |cff8398A6>|r |cffF1BD57%s|r%s", EL("srcDungeon"), instName, targetName, coordTxt), -locID
+            local drop = targetName ~= LOADING() and (subID > 0 and "n" .. subID or "o" .. extraID) or nil
+            return format("|cffC9A4EF[%s]|r |cffEDF4F7%s|r |cff8398A6>|r |cffF1BD57%s|r%s", EL("srcDungeon"), instName, targetName, coordTxt), -locID, drop
         end
         return format("|cffC9A4EF[%s]|r |cffEDF4F7%s|r%s", EL("srcDungeon"), instName, coordTxt), -locID
 
@@ -1079,16 +1080,17 @@ function DropSourceInspector.composeSingleSourceRecord(recordItem, acc)
     elseif kind == "M" then
         local locName = DropSourceInspector.determineLocationName(locID)
         local npc = (subID > 0) and npcFor(subID, acc) or nil
-        return DropSourceInspector.composeLabeledRecord("EA837E", EL("srcMob"), locName, npc, "EA837E", coordTxt), (locID ~= 0 and locID or nil)
+        return DropSourceInspector.composeLabeledRecord("EA837E", EL("srcMob"), locName, npc, "EA837E", coordTxt), (locID ~= 0 and locID or nil),
+            npc and npc ~= LOADING() and "n" .. subID or nil
 
     elseif kind == "O" then
         local locName = DropSourceInspector.determineLocationName(locID)
         local objName = (subID > 0) and DropSourceInspector.determineObjectName(subID) or nil
         local tagText = format("|cff4BC8E8[%s]|r", EL("srcObject"))
         if locName and objName then
-            return format("%s |cffEDF4F7%s|r |cff8398A6>|r |cff4BC8E8%s|r%s", tagText, locName, objName, coordTxt), (locID ~= 0 and locID or nil)
+            return format("%s |cffEDF4F7%s|r |cff8398A6>|r |cff4BC8E8%s|r%s", tagText, locName, objName, coordTxt), (locID ~= 0 and locID or nil), "o" .. subID
         elseif locName or objName then
-            return format("%s |cffEDF4F7%s|r%s", tagText, locName or objName, coordTxt), (locID ~= 0 and locID or nil)
+            return format("%s |cffEDF4F7%s|r%s", tagText, locName or objName, coordTxt), (locID ~= 0 and locID or nil), objName and "o" .. subID or nil
         end
         -- nothing known but the kind: the label alone (never "Object Object")
         return tagText .. coordTxt, nil
@@ -1210,18 +1212,27 @@ local function askShared(kind, arg)
     local ver = memoKey()
     local ok, lines = pcall(fn, arg)
     lines = (ok and type(lines) == "table" and not Kit.IsSecret(lines)) and lines or {}
-    local vendor = false
+    local vendor, seenDrop = false, nil
     local first = lines[1]
     if kind == "i" and type(first) == "table" and type(share.Text) == "function" then
         local okT, soldBy = pcall(share.Text, "soldBy")
         vendor = okT and first[1] == soldBy
+        local line = lines[vendor and 2 or 1]
+        if line and not line[3] and type(share.Lookup) == "function" then
+            local okLabel, label = pcall(share.Text, "droppedBy")
+            if okLabel and label == line[1] then
+                local okIndex, index = pcall(share.Lookup, "drops")
+                local ids = okIndex and type(index) == "table" and index[arg]
+                if type(ids) == "table" and #ids == 1 then seenDrop = Kit.Str(ids[1]) end
+            end
+        end
     end
     local old = sharedMemo[key]
     if sharedMemoN > 600 then sharedMemo, sharedMemoN, old = {}, 0, nil end
     if not old then sharedMemoN = sharedMemoN + 1 end
     local text = linesText(lines)
-    sharedMemo[key] = { ver = ver, lines = lines, vendor = vendor, text = text }
-    if not old or old.text ~= text or old.vendor ~= vendor then Items.BumpSoon("lines") end
+    sharedMemo[key] = { ver = ver, lines = lines, vendor = vendor, text = text, seenDrop = seenDrop }
+    if not old or old.text ~= text or old.vendor ~= vendor or old.seenDrop ~= seenDrop then Items.BumpSoon("lines") end
 end
 
 local function sharedJob()
@@ -1244,9 +1255,9 @@ end
 local function sharedAnswer(kind, arg, shift)
     local key = kind .. tostring(arg) .. (shift and "s" or "")
     local m = sharedMemo[key]
-    if m and m.ver == memoKey() then return m.lines, m.vendor, true end
+    if m and m.ver == memoKey() then return m.lines, m.vendor, true, m.seenDrop end
     queueShared(kind, arg, key)
-    if m then return m.lines, m.vendor, true end
+    if m then return m.lines, m.vendor, true, m.seenDrop end
     return NO_LINES, false, false
 end
 
@@ -1472,8 +1483,12 @@ function DropSourceInspector.composeReagentUsage(itemID)
     return concat(parts, " |cff8398A6·|r ")
 end
 
--- sources { text, text }, recipe source, reagents line, place key of the first source (negative: a dungeon)
+-- sources { text }, recipe source, reagents line, place key of the first source (negative: a dungeon)
+-- (one source: the tooltip shows one "source" row since 2026-12-12; a second one only asked for names
+-- nobody saw, and each name that came refilled the tooltip)
+DropSourceInspector.MAX_SOURCES = 1
 function DropSourceInspector.composeItemSources(itemID, itemLink, shift, acc)
+    local most = DropSourceInspector.MAX_SOURCES
     local out = {}
     local primaryLocKey
     local craftedRaw = addon.CraftedItemDB and addon.CraftedItemDB[itemID]
@@ -1530,19 +1545,25 @@ function DropSourceInspector.composeItemSources(itemID, itemLink, shift, acc)
             for rec in raw:gmatch("([^;]+)") do
                 if skipVendors and (rec:find("^V:") or rec:find("^VN:")) then
                     -- left out
-                elseif #out < 2 and not (profLine and rec:find("^P:")) then
-                    local text, locKey = DropSourceInspector.composeSingleSourceRecord(rec, acc)
+                elseif #out < most and not (profLine and rec:find("^P:")) then
+                    local text, locKey, drop = DropSourceInspector.composeSingleSourceRecord(rec, acc)
                     if locKey and not primaryLocKey then primaryLocKey = locKey end
-                    if text and text ~= out[1] then out[#out + 1] = text end
+                    if text and text ~= out[1] then
+                        out[#out + 1] = text
+                        if drop and acc then
+                            acc.dropKeys = acc.dropKeys or {}
+                            acc.dropKeys[#out] = drop
+                        end
+                    end
                 end
             end
         end
     end
 
     -- quests that give it, from EzWoW users' records (when the data names no quest)
-    if #out < 2 and not (type(raw) == "string" and (raw:find("^Q:") or raw:find(";Q:"))) then
+    if #out < most and not (type(raw) == "string" and (raw:find("^Q:") or raw:find(";Q:"))) then
         for _, questID in ipairs(DropSourceInspector.sharedQuestRewards(itemID) or {}) do
-            if #out >= 2 then break end
+            if #out >= most then break end
             local title = questFor(questID, acc)
             if title then
                 local done = DropSourceInspector.hasQuestCompleted(questID) and format(" |cffAEE26A[%s]|r", EL("collected")) or ""

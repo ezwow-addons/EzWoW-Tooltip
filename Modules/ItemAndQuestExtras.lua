@@ -461,7 +461,7 @@ function ItemQuestEnricher.sources(ctx)
     local ok, list, recipeSrc, reagLine, locKey = pcall(Data.composeItemSources, ctx.id, ctx.link, ctx.shift, acc)
     if not ok then error(list, 0) end
     s = { ver = ver, list = list or {}, recipe = recipeSrc, reagents = reagLine, locKey = locKey, pending = acc.pending,
-          waitLines = acc.waitLines }
+          waitLines = acc.waitLines, dropKeys = acc.dropKeys }
     ctx._src = s
     return s
 end
@@ -576,16 +576,17 @@ register({
     -- (the places kept while the first answer is worked out in the background)
     has = function(ctx) return Data.sharedLinesGuess(ctx.id, ctx.shift) end,
     rows = function(ctx)
-        local lines, _, ready = Data.sharedItemLines(ctx.id, ctx.shift)
+        local lines, vendor, ready, seenDrop = Data.sharedItemLines(ctx.id, ctx.shift)
         if not ready then
             -- (the records know nothing for it: no place, rather than a blank one)
             if Data.sharedLinesGuess(ctx.id, ctx.shift) <= 0 then return nil end
             return PENDING
         end
         local out = {}
-        for _, line in ipairs(lines) do
+        for i, line in ipairs(lines) do
             if type(line) == "table" and type(line[1]) == "string" and type(line[2]) == "string" then
                 out[#out + 1] = row(format("%s|cffA7B9C5%s:|r |cffEDF4F7%s|r", ITEM_TAGS.SEEN_SRC, line[1], line[2]))
+                if not ctx.shift and i == (vendor and 2 or 1) then out[#out].seenDrop = seenDrop end
                 -- an opened list (Shift) goes on under it
                 for _, more in ipairs(type(line[3]) == "table" and line[3] or {}) do
                     if type(more) == "string" then out[#out + 1] = row(ITEM_TAGS.REC_MORE .. "    |cffEDF4F7" .. more .. "|r") end
@@ -643,12 +644,14 @@ register({
     id = "EzWoW-Tooltip:sources", kinds = "item", slot = "sources", builtin = true,
     listens = { "names", "items", "share", "index", "collect", "lines" },
     enabled = function() return itemCfg().showSourceInfo ~= false end,
+    -- (one source row: the second "alt source" row repeated the first or the shop / drop rows, and its late
+    -- names wrapped the tooltip after it showed; 2026-12-12 user: not needed)
     rows = function(ctx)
         local s = ItemQuestEnricher.sources(ctx)
-        local out = {}
-        if s.list[1] then out[1] = row(format("%s|cffA7B9C5%s:|r %s", ITEM_TAGS.SOURCE1, EL("source"), s.list[1])) end
-        if s.list[2] then out[#out + 1] = row(format("%s|cff8398A6%s:|r %s", ITEM_TAGS.SOURCE2, EL("source2"), s.list[2])) end
-        return out[1] and out or nil
+        if not s.list[1] then return nil end
+        local r = row(format("%s|cffA7B9C5%s:|r %s", ITEM_TAGS.SOURCE1, EL("source"), s.list[1]))
+        r.dropKey = s.dropKeys and s.dropKeys[1]
+        return { r }
     end,
 })
 
@@ -725,27 +728,8 @@ register({
     end,
 })
 
--- the dungeon's collection row: "loading" until the first count of the place is done, then filled in place
-local function dungeonKey(ctx)
-    local key = ItemQuestEnricher.sources(ctx).locKey
-    return (key and key < 0) and key or nil
-end
-
-register({
-    id = "EzWoW-Tooltip:dungeon", kinds = "item", slot = "dungeon", builtin = true,
-    listens = { "zone", "collect" },
-    enabled = function() return itemCfg().showSourceInfo ~= false end,
-    has = function() return 1 end,
-    placeholder = function() return loadingRow(ITEM_TAGS.ZONE_COL, "instCollect") end,
-    rows = function(ctx)
-        local key = dungeonKey(ctx)
-        if not key then return nil end
-        local summary, _, pending = Data.resolveZoneCollectionSummary(key)
-        if summary then return { row(format("%s|cffA7B9C5%s:|r %s", ITEM_TAGS.ZONE_COL, EL("instCollect"), summary)) } end
-        if pending then return PENDING end
-        return nil
-    end,
-})
+-- (no dungeon collection row: 2026-12-12 user, not needed. It kept a loading place on every item and its
+-- count, coming after the tooltip showed, wrapped into two or three lines and grew the tooltip.)
 
 register({
     id = "EzWoW-Tooltip:usedin", kinds = "item", slot = "usedin", builtin = true,
@@ -924,6 +908,7 @@ register({
         local ok, line = pcall(pr.CraftCostTooltipLine, ctx.tip, ctx.id)
         line = ok and Kit.Str(line) or nil
         if not line or line == "" then return nil end
+        line = line:gsub("^(|c%x%x%x%x%x%x%x%x[^|:]+)|r ", "%1:|r ", 1)
         return { { text = ITEM_TAGS.CRAFT_COST .. line, r = 1, g = 1, b = 1 } }
     end,
 })

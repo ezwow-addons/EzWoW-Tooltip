@@ -30,13 +30,16 @@
 -- * The row set of one hover is fixed: the first fill of a hover decides how many rows each provider has
 --   (rows now, a "loading" place, or none); later fills of the same hover keep that count (late rows fill
 --   their place in; more rows wait for the next hover; fewer leave their place empty). Shift starts over.
+--   While the show delay keeps the tooltip invisible the row set is not fixed yet (hover.provisional): the
+--   first fill after it shows fixes it.
 -- * A live row (growOnce: a unit's target, speed, cast ...) is there only once it has something to show:
 --   the first time it has, its place is added (the tooltip grows once); from then on it stays for the rest
 --   of the hover, Shift included, and says a dim "-" (dash(ctx)) while it has nothing (2026-12-03, user:
 --   appear once, then stay; never shrink, never flicker). A new hover starts with the ones that have rows.
 -- * Which slots another provider covers is decided once per hover.
--- * A provider over its budget (twice, or 4x once) answers in the background for the rest of the session;
---   three errors switch it off for the session (the built-in rows it covered come back from the next hover).
+-- * A provider clearly over its budget (1.5x, twice in a row; or 4x once) answers in the background; after
+--   five background answers within budget in a row it answers in the fill again. Three errors switch it off
+--   for the session (the built-in rows it covered come back from the next hover).
 -- * Rows are kept per provider and thing shown until the provider's version changes.
 -- * Once a provider answered for a thing in this session, it never shows "loading" for it again: a new version
 --   (bags, collection, shared records, an index ...), its background answer, a "loading" or not-ready answer or
@@ -60,11 +63,15 @@ Providers.MAX_ROWS = 40          -- rows of one provider for one thing
 Providers.CACHE_MAX = 400        -- things kept per provider (then the cache starts over)
 Providers.ERRORS_OFF = 3
 Providers.DEFAULT_BUDGET = 2     -- ms per answer
+Providers.STRIKE_FACTOR = 1.5    -- an answer over budget x this is a strike
+Providers.STRIKES_IN_A_ROW = 2   -- strikes in a row that send a provider to the background
+Providers.SPIKE_FACTOR = 4       -- one answer over budget x this sends it at once
+Providers.FAST_TO_RETURN = 5     -- background answers within budget in a row that bring it back into the fill
 
 -- fixed order of the slots (the order never depends on which addon loaded first)
 Providers.SLOTS = {
     item = { "title", "ilvl", "collection", "seen", "gear", "sources", "recipe", "reagents", "tokens",
-             "dungeon", "usedin", "fish", "counts", "sell", "buy", "auction", "craftcost", "quickaction", "id" },
+             "dungeon", "usedin", "fish", "counts", "sell", "buy", "auction", "craftcost", "storage", "quickaction", "id" },
     unit = { "card", "target", "targetby", "talent", "ilvl", "mount", "pvp", "speed", "cast", "threat",
              "npc", "drops", "quests", "dungeon", "rare", "skinning", "id" },
     spell = { "recipe", "reagents", "craftcost", "learn", "id" },
@@ -285,6 +292,7 @@ function Providers.NormalizeRow(row)
     local indent = Kit.Num(row.indent)
     if indent and indent > 0 then out.indent = math.min(indent, 200) end
     if row.small == true then out.small = true end
+    out.dropKey, out.seenDrop = Kit.Str(row.dropKey), Kit.Str(row.seenDrop)
     return out
 end
 
@@ -379,11 +387,25 @@ local function compute(e, ctx, key, ver)
         end
         return "off", nil
     end
-    if spent > e.budgetMs then
+    -- (2026-12-12 dev check: ilvl, collection, counts, sell, auction and Bags' storage went to the background
+    -- for the whole session at 2.0-2.5 ms, after two slow answers hours apart: the game's garbage collector
+    -- and other addons run inside the measure. Their late rows changed the tooltip's size after it showed.)
+    -- A strike is an answer clearly over the budget (STRIKE_FACTOR); only strikes in a row count, a fast
+    -- answer clears them. A background provider whose answers are fast again comes back into the fill.
+    if spent > e.budgetMs * Providers.STRIKE_FACTOR then
         e.strikes = e.strikes + 1
-        if not e.async and (e.strikes >= 2 or spent > e.budgetMs * 4) then
+        e.fast = 0
+        if not e.async and (e.strikes >= Providers.STRIKES_IN_A_ROW or spent > e.budgetMs * Providers.SPIKE_FACTOR) then
             e.async = true
             note(e, "provider", string.format("answers in the background from now on (%.1f ms > %.1f ms)", spent, e.budgetMs))
+        end
+    else
+        e.strikes = 0
+        if e.async and spent <= e.budgetMs then
+            e.fast = (e.fast or 0) + 1
+            if e.fast >= Providers.FAST_TO_RETURN then
+                e.async, e.fast = false, 0
+            end
         end
     end
     local state, rows = dropNameRows(e, normalizeRows(result))
@@ -418,6 +440,15 @@ local function queueAsync(e, ctx, key, ver)
     if not Kit.JobBusy("EzWoW-Tooltip:async") then
         Kit.Job("EzWoW-Tooltip:async", asyncJob, { budget = 3, combatBudget = 1 })
     end
+end
+
+-- a background answer for this thing is still queued or being worked out (the show delay waits for it)
+function Providers.Busy(subject)
+    if subject == nil then return false end
+    for _, job in ipairs(asyncQueue) do
+        if job.ctx and job.ctx.subject == subject and not job.e.disabled then return true end
+    end
+    return false
 end
 
 local function call(e, name, ctx)
@@ -588,6 +619,13 @@ function Providers.Compose(ctx, hover)
     local out = {}
     if not l then return out, false end
     local results = {}
+    -- While the show delay keeps the tooltip invisible (hover.provisional, Core/Block.lua), nothing of the row
+    -- set is fixed yet: each fill decides it again, so a background answer that came meanwhile takes its real
+    -- number of rows before the tooltip is seen. The row set is fixed from the first fill after it shows
+    -- (2026-12-12 dev check: a loading place of one row took a background answer of several rows after the
+    -- tooltip showed - cut to one row, then the whole answer at the next refill: the tooltip grew 90 px).
+    local provisional = hover.provisional == true
+    if provisional then hover.covers = nil end
     -- (the hover's first fill: what it shows then is how it starts, not growth)
     local firstFill = hover.covers == nil
     if not hover.covers then
@@ -615,6 +653,7 @@ function Providers.Compose(ctx, hover)
         end
     end
     local waiting = false
+    local sections = {}
     local itemAnswers
     if ctx.kind == "item" then
         if not hover.itemAnswers or hover.itemAnswers.shift ~= ctx.shift then
@@ -623,6 +662,7 @@ function Providers.Compose(ctx, hover)
         itemAnswers = hover.itemAnswers
     end
     for _, e in ipairs(l) do
+        local mark = #out
         local state, rows
         if e.builtin and type(e.slot) == "string" and hover.covers[e.slot] then
             state = "off"
@@ -635,6 +675,7 @@ function Providers.Compose(ctx, hover)
             state, rows = stableItemRow(itemAnswers, e, ctx, hover, state, rows)
         end
         local reserved = hover.slots[e.id]
+        if provisional and not e.growOnce then reserved = nil end
         if e.growOnce then
             -- (a live row: its place comes with its first rows and stays; Shift keeps it)
             hover.grown = hover.grown or {}
@@ -681,8 +722,30 @@ function Providers.Compose(ctx, hover)
                 for _ = 1, reserved do out[#out + 1] = BLANK end
             end
         end
+        -- (which group each row belongs to: the block draws a small heading over each group, Core/Block.lua)
+        local group = Providers.GroupOf(ctx.kind, e.slot)
+        if group and (group ~= "footer" or e.builtin) then
+            for i = mark + 1, #out do sections[i] = group end
+        end
     end
+    out.sections = sections
     return out, waiting
+end
+
+-- Groups of the rows (2026-12-12 user: "ezwow만의 툴팁"): item rows under "info", "source" and "value"
+-- headings; the ID row is the footer (it shares its line with the name line). Slots outside these have no
+-- heading. Groups follow the fixed slot order, so each one is a run of rows.
+Providers.GROUPS = {
+    item = { title = "info", ilvl = "info", collection = "info",
+             seen = "source", gear = "source", sources = "source", recipe = "source", reagents = "source",
+             tokens = "source", dungeon = "source", usedin = "source", fish = "source",
+             counts = "owned", sell = "value", buy = "value", auction = "value", craftcost = "value",
+             storage = "storage", id = "footer" },
+    spell = { id = "footer" }, aura = { id = "footer" }, quest = { id = "footer" }, unit = { id = "footer" },
+}
+function Providers.GroupOf(kind, slot)
+    local groups = Providers.GROUPS[kind]
+    return groups and type(slot) == "string" and groups[slot] or nil
 end
 
 -- Would this addon draw the slot now (lines on, its option on)? For other addons that leave a row out

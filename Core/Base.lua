@@ -537,8 +537,9 @@ do
     local processor = _G.TooltipDataProcessor
     local itemType = Enum and Enum.TooltipDataType and Enum.TooltipDataType.Item
     local lineTypes = Enum and Enum.TooltipDataLineType
-    local lastSet, replacement, pendingSet
-    local equippedSets, itemSets, itemSetCount = {}, {}, 0
+    local lastSet, pendingSet
+    local replacements = setmetatable({}, { __mode = "k" })
+    local equippedSets, comparedSets, itemSets, bagSets, itemSetCount = {}, {}, {}, {}, 0
     local ITEM_SET_CACHE_LIMIT = 64
     local WARM_EQUIPMENT = "EzWoW-Tooltip:equipment-sets"
     local warmPending = false
@@ -558,7 +559,8 @@ do
         if type(line) ~= "table" or Kit.IsSecret(line) then return nil end
         local lineType = Kit.Num(line.type)
         local blank = lineType == lineTypes.Blank or (lineTypes.Separator and lineType == lineTypes.Separator)
-        if not isTitle and lineType ~= lineTypes.None and not blank then return nil end
+        if not isTitle and lineType ~= lineTypes.None and (not lineTypes.DisabledLine or lineType ~= lineTypes.DisabledLine)
+            and not blank then return nil end
         if Kit.IsSecret(line.leftText) or Kit.IsSecret(line.rightText) then return nil end
         if type(line.rightText) == "string" and line.rightText ~= "" then return nil end
         local text = Kit.Str(line.leftText)
@@ -571,7 +573,7 @@ do
     end
 
     local function setSection(lines, knownName, findSmall)
-        local fallbackTotal, fallbackFirst, smallName, smallTotal, smallFirst
+        local fallbackTotal, fallbackFirst, candidateName, candidateTotal, candidateFirst
         for i = 2, #lines do
             local text = lineText(lines[i])
             local name, worn, total
@@ -598,25 +600,27 @@ do
                     if last > endOfPieces then return name, total, i, last, total > 0 and required <= total, required end
                     if name == knownName then
                         fallbackTotal, fallbackFirst = total, i
-                    elseif findSmall and total < 4 and not smallName then
-                        smallName, smallTotal, smallFirst = name, total, i
+                    elseif findSmall and not candidateName then
+                        candidateName, candidateTotal, candidateFirst = name, total, i
                     end
                 end
             end
         end
         if fallbackFirst then return knownName, fallbackTotal, fallbackFirst, fallbackFirst + fallbackTotal, false end
-        if smallName then return smallName, smallTotal, smallFirst, smallFirst + smallTotal, false, nil, true end
+        if candidateName then
+            return candidateName, candidateTotal, candidateFirst, candidateFirst + candidateTotal, false, nil, true
+        end
     end
 
     -- The game can send a tiny first list without its bonus rows. Verify the
     -- header with the game's set name before treating it as a set at all.
-    local function isItemSetName(id, name)
-        if not (C_Item and C_Item.GetItemInfo and C_Item.GetItemSetInfo) then return false end
-        local ok, setID = Kit.SafeCall(function() return select(16, C_Item.GetItemInfo(id)) end)
+    local function setIDFor(item, name)
+        if not (item and C_Item and C_Item.GetItemInfo and C_Item.GetItemSetInfo) then return nil end
+        local ok, setID = Kit.SafeCall(function() return select(16, C_Item.GetItemInfo(item)) end)
         setID = ok and Kit.Num(setID)
-        if not setID or setID <= 0 then return false end
+        if not setID or setID <= 0 then return nil end
         local found, setName = Kit.SafeCall(C_Item.GetItemSetInfo, setID)
-        return found and Kit.Str(setName) == name
+        if found and Kit.Str(setName) == name then return setID end
     end
 
     local function copySet(lines, first, last)
@@ -639,7 +643,13 @@ do
     end
 
     local function clearFill()
-        lastSet, replacement, pendingSet = nil, nil, nil
+        lastSet, replacements[_G.GameTooltip], pendingSet = nil, nil, nil
+    end
+
+    local function replaceSet(tip, lines, first, last, rows)
+        local consumed = {}
+        for i = first, last do consumed[lines[i]] = true end
+        replacements[tip] = { first = lines[first], consumed = consumed, rows = rows }
     end
 
     local function rememberEquipment(name, total, rows, lines, first, slot, link)
@@ -649,7 +659,8 @@ do
         local members = {}
         for i = first + 1, first + total do members[lineText(lines[i])] = true end
         links[slot] = link
-        equippedSets[name] = { total = total, rows = rows, links = links, members = members }
+        equippedSets[name] = { total = total, rows = rows, links = links, members = members,
+            setID = known and known.setID or setIDFor(link, name) }
     end
 
     local function warmEquipment()
@@ -680,7 +691,8 @@ do
 
     local function invalidateEquipment()
         clearFill()
-        equippedSets, itemSets, itemSetCount = {}, {}, 0
+        equippedSets, comparedSets, itemSets, bagSets, itemSetCount = {}, {}, {}, {}, 0
+        wipe(replacements)
         Kit.CancelJob(WARM_EQUIPMENT)
         warmPending = true
         warmEquipment()
@@ -701,21 +713,49 @@ do
         return ok and not Kit.IsSecret(data) and data == pendingSet
     end
 
+    local function prepareEquippedComparison(tip, data)
+        local tipCore = ns.Tip
+        if not tipCore or tipCore.Forbidden(tip) or not tipCore.LinesOn() or not tipCore.IsComparison(tip) then return end
+        if Kit.IsSecret(data) or type(data) ~= "table" or tipCore.IsPrimary(tip, data) ~= true then return end
+        replacements[tip] = nil
+        local lines = data.lines
+        if Kit.IsSecret(lines) or type(lines) ~= "table" then return end
+        local name, total, first, last, complete = setSection(lines, nil, true)
+        if not name then return end
+        local id = Kit.Num(data.id)
+        local link = Kit.Str(data.hyperlink)
+        local setID = setIDFor(link and link ~= "" and link or id, name)
+        local cached = equippedSets[name]
+        if cached and not ((setID and setID == cached.setID)
+            or (not setID and cached.members[lineText(lines[1], true)])) then cached = nil end
+        local known = setID and comparedSets[setID]
+        if known and (not cached or known.total > cached.total) then cached = known end
+        if cached and (not complete or total < cached.total) then
+            replaceSet(tip, lines, first, last, cached.rows)
+        elseif setID and complete and (not known or total > known.total) then
+            local rows = copySet(lines, first, last)
+            if rows then comparedSets[setID] = { total = total, rows = rows } end
+        end
+    end
+
     local function prepareSet(tip, data)
-        if tip ~= _G.GameTooltip then return end
+        if tip ~= _G.GameTooltip then return prepareEquippedComparison(tip, data) end
         local tipCore = ns.Tip
         if not tipCore or tipCore.Forbidden(tip) or not tipCore.LinesOn() then clearFill(); return end
         local ok, info = Kit.SafeCall(tip.GetPrimaryTooltipInfo, tip)
         if not ok or type(info) ~= "table" or Kit.IsSecret(info) or Kit.IsSecret(info.tooltipData)
             or type(data) ~= "table" or Kit.IsSecret(data) or info.tooltipData ~= data then return end
-        replacement, pendingSet = nil, nil
+        replacements[tip], pendingSet = nil, nil
         local getter, args = Kit.Str(info.getterName), info.getterArgs
         if type(args) ~= "table" or Kit.IsSecret(args) then args = {} end
         local slot, owner = Kit.Num(args[2]), tipCore.OwnerOf(tip)
         local lines = data.lines
         if not owner or type(lines) ~= "table" or Kit.IsSecret(lines) then clearFill(); return end
 
-        local id = Kit.Num(data.id)
+        local id, guid = Kit.Num(data.id), Kit.Str(data.guid)
+        local okName, ownerName = Kit.SafeCall(owner.GetName, owner)
+        ownerName = okName and Kit.Str(ownerName)
+        local bagSlot = ownerName and ownerName:match("^EzWoWBagsSlot%d+$")
         local location, linkAPI, link
         if getter == "GetInventoryItem" and Kit.Str(args[1]) == "player" then
             location, linkAPI = "player", _G.GetInventoryItemLink
@@ -737,6 +777,14 @@ do
             local requested = Kit.Num(args[1])
             if requested then location, slot, link = "id", 0, "item:" .. requested end
         end
+        -- Native refills can switch accessors. Derive the live bag and slot
+        -- from the owned button when the primary data still matches its item.
+        local entry = bagSlot and owner.ezEntry
+        if type(location) ~= "number" and location ~= "player" and id and type(entry) == "table"
+            and not Kit.IsSecret(entry) and Kit.Num(entry.id) == id then
+            location, slot = Kit.Num(entry.bag), Kit.Num(entry.slot)
+            linkAPI = C_Container and C_Container.GetContainerItemLink
+        end
         -- A gear list row has its own link even if a native refill omits its getter.
         if location == nil and id and id > 0 and (Kit.Bool(owner.isGearRow) or Kit.Bool(owner.isSearchRow)) then
             local rowLink = Kit.Str(owner.link)
@@ -752,7 +800,11 @@ do
         end
         -- Color, label and hyperlink wrappers are display data, not part of the item variant.
         link = link and link:match("(item:[%d:%-]+)")
-        local guid = Kit.Str(data.guid)
+        if type(location) == "number" and (not link or id and link == "item:" .. id) then
+            local hyperlink = Kit.Str(data.hyperlink)
+            local dataLink = hyperlink and hyperlink:match("(item:[%d:%-]+)")
+            if id and dataLink and tonumber(dataLink:match("item:(%d+)")) == id then link = dataLink end
+        end
         -- The same bag item can lose its full link while C_TooltipInfo refills it.
         -- Reuse the verified variant only if the game still identifies the same instance.
         if type(location) == "number" and id and guid and lastSet and lastSet.owner == owner
@@ -761,20 +813,39 @@ do
             link = lastSet.link
         end
         local linkID = link and tonumber(link:match("item:(%d+)"))
-        if Kit.IsSecret(data.id) or not linkID or (id and id > 0 and id ~= linkID) then clearFill(); return end
-        local cacheKey = location ~= "player" and (type(location) == "number" and "bag" or location) .. ":" .. link
+        local bag = type(location) == "number"
+        if Kit.IsSecret(data.id) or (linkID and id and id > 0 and id ~= linkID) then clearFill(); return end
+        local itemID = linkID or (bag and id)
+        if not itemID or itemID <= 0 then clearFill(); return end
+        local cacheKey = link and location ~= "player" and (bag and "bag" or location) .. ":" .. link
         local known = cacheKey and itemSets[cacheKey]
         local sameSlot = lastSet and lastSet.owner == owner and lastSet.location == location
             and lastSet.slot == slot and lastSet.link == link
+            and (not lastSet.guid or not guid or lastSet.guid == guid)
         local knownName = sameSlot and lastSet.name or (known and known.name)
-        local findSmall = type(location) == "number" or location == "link" or location == "player"
-        local name, total, first, last, complete, required, small = setSection(lines, knownName, findSmall)
-        if not name or (small and not isItemSetName(linkID, name)) then clearFill(); return end
+        local checkHeader = bag or location == "link" or location == "player"
+        local name, total, first, last, complete, required, needsVerification = setSection(lines, knownName, checkHeader)
+        -- A bag refill can return only the ID or change its hyperlink form.
+        -- A set ID checked against the current item and header is invariant across those accessors.
+        local setID
+        if name and (bag or needsVerification) then
+            local item = link and link ~= "item:" .. itemID and link or itemID
+            setID = (sameSlot and lastSet.name == name and lastSet.setID)
+                or (known and known.name == name and known.setID) or setIDFor(item, name)
+        end
+        if not name or (needsVerification and not setID) then
+            -- Text can be absent for one refill; keep the last verified set for this same slot.
+            if not sameSlot then clearFill() end
+            return
+        end
+        if needsVerification and bag and total >= 4 then complete = true end
         local cached
         if sameSlot and lastSet.name == name then
             cached = lastSet
         elseif known and known.name == name then
             cached = known
+        elseif bag and setID and bagSets[setID] then
+            cached = bagSets[setID]
         elseif location == "player" then
             local known = equippedSets[name]
             if known and (known.links[slot] == link
@@ -784,24 +855,24 @@ do
         end
         -- Keep a cold one-to-three-piece answer hidden for a native refill. The
         -- display gate still has a timeout for a genuine small set or a cold item.
-        if findSmall and not cached and total < 4 then pendingSet = data end
+        if checkHeader and not cached and total < 4 then pendingSet = data end
         if cached and (total < cached.total or not complete) then
             if location == "player" and cached.links then cached.links[slot] = link end
-            local consumed = {}
-            for i = first, last do consumed[lines[i]] = true end
-            replacement = { first = lines[first], consumed = consumed, rows = cached.rows }
+            replaceSet(tip, lines, first, last, cached.rows)
         elseif complete then
             local rows = copySet(lines, first, last)
             lastSet = rows and { owner = owner, location = location, slot = slot, link = link,
-                id = linkID, guid = guid, name = name, total = total, rows = rows } or nil
+                id = itemID, guid = guid, name = name, setID = setID, total = total, rows = rows } or nil
             if rows and location == "player" then
                 rememberEquipment(name, total, rows, lines, first, slot, link)
-            elseif rows and cacheKey then
-                if not itemSets[cacheKey] then
-                    if itemSetCount >= ITEM_SET_CACHE_LIMIT then itemSets, itemSetCount = {}, 0 end
+            elseif rows and (cacheKey or (bag and setID)) then
+                local snapshot = { name = name, setID = setID, total = total, rows = rows }
+                if (cacheKey and not itemSets[cacheKey]) or (not cacheKey and not bagSets[setID]) then
+                    if itemSetCount >= ITEM_SET_CACHE_LIMIT then itemSets, bagSets, itemSetCount = {}, {}, 0 end
                     itemSetCount = itemSetCount + 1
                 end
-                itemSets[cacheKey] = { name = name, total = total, rows = rows }
+                if cacheKey then itemSets[cacheKey] = snapshot end
+                if bag and setID then bagSets[setID] = snapshot end
             end
         else
             lastSet = nil
@@ -812,7 +883,8 @@ do
     end
 
     local function restoreSetLine(tip, line)
-        if not replacement or tip ~= _G.GameTooltip or Kit.IsSecret(line) or not replacement.consumed[line] then return end
+        local replacement = replacements[tip]
+        if not replacement or Kit.IsSecret(line) or not replacement.consumed[line] then return end
         if line == replacement.first then
             for _, row in ipairs(replacement.rows) do tip:AddLine(row.text, row.r, row.g, row.b, row.wrap, row.offset) end
         end
@@ -827,24 +899,56 @@ do
         processor.AddLinePreCall(lineTypes.None, restoreSetLine)
         processor.AddLinePreCall(lineTypes.Blank, restoreSetLine)
         if lineTypes.Separator then processor.AddLinePreCall(lineTypes.Separator, restoreSetLine) end
+        if lineTypes.DisabledLine then processor.AddLinePreCall(lineTypes.DisabledLine, restoreSetLine) end
         Kit.On(TooltipEngine, "PLAYER_REGEN_ENABLED", warmEquipment)
         Kit.On(TooltipEngine, "PLAYER_EQUIPMENT_CHANGED", invalidateEquipment)
         Kit.On(TooltipEngine, "PLAYER_ENTERING_WORLD", invalidateEquipment)
         _G.GameTooltip:HookScript("OnHide", function()
             -- The game can hide and reopen the tooltip for the same item during a refill.
-            replacement, pendingSet = nil, nil
+            replacements[_G.GameTooltip], pendingSet = nil, nil
         end)
     end
-    if itemType and lineTypes and lineTypes.None and type(processor) == "table"
-        and type(processor.AddTooltipPreCall) == "function" and type(processor.AddLinePreCall) == "function" then
-        processor.AddTooltipPreCall(itemType, function(tip, data)
-            local block = ns.Block
-            if block then block.PrepareNativeBagRows(tip, data) end
-        end)
-        processor.AddLinePreCall(lineTypes.None, function(tip, line)
-            local block = ns.Block
-            if block then return block.WrapNativeBagRow(tip, line) end
-        end)
+end
+
+-- A trade countdown is sent both as a typed line and as plain text
+-- on item refills. Keep it as one native row with a deterministic wrap.
+do
+    local Kit = ns.Kit
+    local processor = _G.TooltipDataProcessor
+    local lineTypes = Enum and Enum.TooltipDataLineType
+    local format = Kit and Kit.Str(_G.BIND_TRADE_TIME_REMAINING)
+    local prefix = format and format:match("^(.-)%%[%d%$]*s")
+
+    local function wrapTrade(tip, line)
+        if tip ~= GameTooltip or not ns.Tip or not ns.Block or ns.Tip.Forbidden(tip)
+            or Kit.IsSecret(line) or type(line) ~= "table" then return end
+        local text = Kit.Str(line.leftText)
+        if not text then return end
+        if Kit.Num(line.type) ~= lineTypes.TradeTimeRemaining then
+            local plain = text:gsub("^|c%x%x%x%x%x%x%x%x", ""):gsub("^|cn[%w_]+:", "")
+            if not prefix or prefix == "" or plain:sub(1, #prefix) ~= prefix then return end
+        end
+        local owner = ns.Tip.OwnerOf(tip)
+        local ok, name = Kit.SafeCall(owner and owner.GetName, owner)
+        name = ok and Kit.Str(name)
+        if not name or not name:match("^EzWoWBagsSlot%d+$") then return end
+        local color, right = line.leftColor, line.rightText
+        if Kit.IsSecret(right) or (right and right ~= "") or Kit.IsSecret(color) then return end
+        color = color or _G.NORMAL_FONT_COLOR
+        local r, g, b
+        if color then
+            if type(color) ~= "table" then return end
+            r, g, b = Kit.Num(color.r), Kit.Num(color.g), Kit.Num(color.b)
+            if not (r and g and b) then return end
+        end
+        local offset = Kit.Num(line.leftOffset)
+        tip:AddLine(ns.Block.WrapBagTradeNote(tip, text, offset), r, g, b, true, offset)
+        return true
+    end
+
+    if Kit and lineTypes and processor and type(processor.AddLinePreCall) == "function" then
+        if lineTypes.TradeTimeRemaining then processor.AddLinePreCall(lineTypes.TradeTimeRemaining, wrapTrade) end
+        if lineTypes.None and prefix and prefix ~= "" then processor.AddLinePreCall(lineTypes.None, wrapTrade) end
     end
 end
 
@@ -888,6 +992,40 @@ local function isStubRow(text)
     return type(text) == "string" and type(stub) == "string" and stub ~= "" and text:find(stub, 1, true) ~= nil
 end
 
+-- An item whose use spell the game has not loaded yet: the game leaves its "Use:" row out and fills the
+-- tooltip again when the spell comes (2026-12-12 dev check: a vendor item's "사용 효과: ..." row came 89 ms
+-- after the tooltip showed, 216x210 -> 245x251). The spell is asked for, and the show delay waits for that
+-- fill like for the one-line answer; a spell that does not come within SPELL_GIVE_UP is not waited for again.
+local SPELL_GIVE_UP = 0.6
+local spellAsked = {}                            -- spell ID -> when it was first asked for
+TooltipEngine.spellWaits = { count = 0 }         -- how often the show delay waited for a use spell (dev check)
+
+function TooltipEngine.ItemSpellLoading(data)
+    local itemAPI, spellAPI = _G.C_Item, _G.C_Spell
+    if type(itemAPI) ~= "table" or type(spellAPI) ~= "table" then return false end
+    local getSpell, isCached = itemAPI.GetItemSpell, spellAPI.IsSpellDataCached
+    if type(getSpell) ~= "function" or type(isCached) ~= "function" or type(data) ~= "table" then return false end
+    local itemType = Enum and Enum.TooltipDataType and Enum.TooltipDataType.Item
+    if itemType == nil or PlatformBridge.nosecret(data.type) ~= itemType then return false end
+    local id = tonumber(PlatformBridge.nosecret(data.id))
+    if not id or id <= 0 then return false end
+    local okSpell, _, spellID = pcall(getSpell, id)
+    spellID = okSpell and tonumber(PlatformBridge.nosecret(spellID)) or nil
+    if not spellID or spellID <= 0 then return false end
+    local okCached, cached = pcall(isCached, spellID)
+    if not okCached or PlatformBridge.nosecret(cached) ~= false then return false end
+    local now = GetTime and GetTime() or 0
+    local first = spellAsked[spellID]
+    if not first then
+        spellAsked[spellID] = now
+        local waits = TooltipEngine.spellWaits
+        waits.count, waits.at, waits.item, waits.spell = waits.count + 1, now, id, spellID
+        if type(spellAPI.RequestLoadSpellData) == "function" then pcall(spellAPI.RequestLoadSpellData, spellID) end
+        return true
+    end
+    return now - first < SPELL_GIVE_UP
+end
+
 function TooltipEngine.IsItemLoading(tipFrame)
     if not tipFrame or ns.Tip.Forbidden(tipFrame) then return false end
     if isStubRow(firstRowText(tipFrame)) then return true end
@@ -895,7 +1033,9 @@ function TooltipEngine.IsItemLoading(tipFrame)
     if tipFrame ~= GameTooltip or type(getter) ~= "function" then return false end
     local ok, data = pcall(getter, tipFrame)
     data = ok and PlatformBridge.nosecret(data)
-    if type(data) ~= "table" or type(PlatformBridge.nosecret(data.lines)) ~= "table" then return false end
+    if type(data) ~= "table" then return false end
+    if TooltipEngine.ItemSpellLoading(data) then return true end
+    if type(PlatformBridge.nosecret(data.lines)) ~= "table" then return false end
     local first = PlatformBridge.nosecret(data.lines[1])
     if type(first) ~= "table" or not isStubRow(PlatformBridge.nosecret(first.leftText)) then return false end
     local index = tonumber(PlatformBridge.nosecret(first.lineIndex))

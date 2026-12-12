@@ -425,11 +425,20 @@ local function isWorldOwner(owner)
     return owner == nil or owner == UIParent or owner == _G.WorldFrame
 end
 
-local function isEzWoWBagSlot(owner)
-    if type(owner) ~= "table" or isForbidden(owner) or type(owner.GetName) ~= "function" then return false end
+local function itemOwnerName(owner)
+    if type(owner) ~= "table" or isForbidden(owner) or type(owner.GetName) ~= "function" then return nil end
     local ok, name = pcall(owner.GetName, owner)
-    name = ok and Kit.Str(name) or nil
+    return ok and Kit.Str(name) or nil
+end
+
+local function isEzWoWBagSlot(owner)
+    local name = itemOwnerName(owner)
     return name ~= nil and name:find("^EzWoWBagsSlot%d+$") ~= nil
+end
+
+function AnchorPlacementEngine.isInventoryItemSlot(owner)
+    local name = itemOwnerName(owner)
+    return name and (name:match("^EzWoWBagsSlot%d+$") or name:match("^Character%a+Slot$")) ~= nil
 end
 
 -----------------------------------------------------------------------------
@@ -673,18 +682,21 @@ function AnchorPlacementEngine.refreshCursorTooltipPosition(repick)
     if not target then return end
     local tipFrame = target.tip
     -- an extra anchor of the game's stretches the tooltip (~1340 px, 2026-12-01): gone before measuring
-    local okN, n = pcall(tipFrame.GetNumPoints, tipFrame)
-    n = okN and Kit.Num(n) or nil
-    if n and n > 1 then
-        tipFrame:ClearAllPoints()
-        applied[tipFrame] = nil
-    end
     local x, y = cursorFor(tipFrame)
     local sw, sh = screenFor(tipFrame)
     if not x or not sw then return end
-    local w, h = sizeOf(tipFrame)
-    local topInset = COMPARE_HEADER_ROOM * scaleOf(UIParent) / scaleOf(tipFrame)
-    if h and h + topInset <= sh then sh = sh - topInset end
+    local okN, n = pcall(tipFrame.GetNumPoints, tipFrame)
+    n = okN and Kit.Num(n) or nil
+    local w, h
+    if n and n > 1 then
+        -- Clearing a native pair of anchors need not publish the new size synchronously.
+        -- Measure again next frame and use this hover's last good dimensions for the repair.
+        w, h = target.lastW, target.lastH
+        tipFrame:ClearAllPoints()
+        applied[tipFrame] = nil
+    else
+        w, h = sizeOf(tipFrame)
+    end
     local comparisonHeight, comparisonMoved = AnchorPlacementEngine.comparisonHeight(tipFrame, target.compareLayout ~= nil)
     local world = tipFrame == GameTooltip and isWorldOwner(target.owner)
     local unitGUID = world and worldUnitGUID or nil
@@ -711,8 +723,9 @@ function AnchorPlacementEngine.refreshCursorTooltipPosition(repick)
     local nearbyResize = (w ~= target.lastW or h ~= target.lastH) and movement <= Place.RESIZE_FOLLOW_PX
     -- Keep the last visible rectangle tied to the cursor for this hover. Pick a different
     -- corner only when it cannot fit on-screen without covering the mouse.
-    local verticalFlip = target.plan and h and movement > Place.RESIZE_FOLLOW_PX
-        and not fitsV(target.plan.dir, y, h, sh)
+    local opposite = target.plan and Place.FLIP_V[target.plan.dir]
+    local verticalFlip = opposite and w and h and movement > Place.RESIZE_FOLLOW_PX
+        and not fitsV(target.plan.dir, y, h, sh) and fitsV(opposite, y, h, sh) and fitsH(opposite, x, w, sw)
     if sameHover and not verticalFlip and (rests or nearbyResize or target.stableEdges) and w and h then
         plan = restingPlan(target.plan, x, y, w, h, sw, sh, rests and 0 or dx, rests and 0 or dy, target.stableEdges)
     end
@@ -759,7 +772,12 @@ end
 -- callbacks may run in different orders from frame to frame.
 function TooltipEngine.CursorPlacementSample(tipFrame)
     local target = activeCursorTarget
-    if target and target.tip == tipFrame then return target.placedCursorX, target.placedCursorY end
+    if not target or target.tip ~= tipFrame then return end
+    local point = applied[tipFrame]
+    if target.pinnedTopLeft and point and point.point == "TOPLEFT" then
+        return target.placedCursorX, target.placedCursorY, point.x, point.y, target.curDir
+    end
+    return target.placedCursorX, target.placedCursorY
 end
 
 -- true while this tooltip follows the mouse (developer check)
@@ -779,6 +797,21 @@ local function trackCursorTooltip(tipFrame, ownerFrame, anchorCfg)
     activeCursorTarget, lastCursorTarget = target, nil
     AnchorPlacementEngine.refreshCursorTooltipPosition()
     cursorDriver:Show()
+end
+
+-- A native refresh can write a second point after the comparison and Show hooks.
+-- Fix it before any later layout pass measures the stretched frame.
+if type(GameTooltip.SetPoint) == "function" then
+    hooksecurefunc(GameTooltip, "SetPoint", function(tip)
+        local target = activeCursorTarget
+        if not target or target.tip ~= tip or not target.pinnedTopLeft
+            or not target.plan or isForbidden(tip) or ownerOf(tip) ~= target.owner then return end
+        local ok, points = Kit.SafeCall(tip.GetNumPoints, tip)
+        points = ok and Kit.Num(points)
+        if points and points > 1 then
+            AnchorPlacementEngine.setPoint(tip, "TOPLEFT", UIParent, "BOTTOMLEFT", target.plan.l, target.plan.t)
+        end
+    end)
 end
 
 local internalOwnerLock = false
@@ -901,6 +934,13 @@ local function comparisonItemKey(tipFrame)
     if not tipFrame then return nil end
     local guid, id = itemGUID(tipFrame)
     return guid or id
+end
+
+function AnchorPlacementEngine.bagComparisonContext(tipFrame)
+    if tipFrame ~= _G.ShoppingTooltip1 and tipFrame ~= _G.ShoppingTooltip2 then return end
+    if ownerOf(tipFrame) ~= GameTooltip then return end
+    local owner, item = ownerOf(GameTooltip), comparisonItemKey(GameTooltip)
+    if item and isEzWoWBagSlot(owner) then return owner, item end
 end
 
 local function visibleComparison(tipFrame, mainTip)
@@ -1292,7 +1332,7 @@ do
     local wait = nil               -- { owner, since, refills, open } while the tooltip waits
     local shownOwner, hiddenAt = nil, 0
     local expiredItemOwner, expiredItemKey
-    local skipOwner = nil
+    local skipOwner, skipItem
     local held = {}                -- tooltip -> { { signal, count, args... }, ... } (latest per signal)
     local driver = CreateFrame("Frame")
     driver:Hide()
@@ -1317,10 +1357,10 @@ do
         if not d or d <= 0 then return 0 end
         return math.min(d, 2)
     end
-    -- An addon that already waited for the mouse to rest (EzWoW - Utility Bar) shows the next tooltip of
-    -- this owner at once.
-    function TooltipEngine.ShowNextWithoutDelay(ownerFrame)
-        skipOwner = ownerFrame
+    -- Utility Bar has already waited for the mouse to rest. Its item layout can still
+    -- settle before display, without a second hover delay.
+    function TooltipEngine.ShowNextWithoutDelay(ownerFrame, measureItem)
+        skipOwner, skipItem = ownerFrame, measureItem == true
     end
     -- true while the tooltip is filled but not shown yet (the dev check counts from the moment it shows)
     function TooltipEngine.IsTooltipWaiting(tipFrame)
@@ -1352,9 +1392,10 @@ do
         return ok and type(fn) == "function"
     end
 
-    local function beginWait(owner, now, delay)
-        wait = { owner = owner, since = now, refills = ownerRefills(owner) }
-        if wait.refills and delay <= OPEN_BEFORE then wait.open = true end
+    local function beginWait(owner, now, delay, skipItemDelay)
+        wait = { owner = owner, since = now, refills = ownerRefills(owner),
+            measureItem = skipItemDelay or isEzWoWBagSlot(owner), skipDelay = skipItemDelay }
+        if wait.refills and delay <= OPEN_BEFORE and not wait.measureItem then wait.open = true end
         shownOwner = nil
         setAlpha(0)
         driver:Show()
@@ -1438,16 +1479,34 @@ do
     end
 
     local function noteWaitLayout(current, now)
-        local w, h = sizeOf(GameTooltip)
-        if not current.layoutStable or w ~= current.width or h ~= current.height then
-            current.width, current.height, current.layoutStable = w, h, now
+        current.sizes = current.sizes or {}
+        for _, tipFrame in ipairs(DELAY_TIPS) do
+            if tipFrame == GameTooltip or current.measureItem then
+                local w, h
+                if tipFrame:IsShown() then w, h = sizeOf(tipFrame) end
+                local old = current.sizes[tipFrame]
+                if not old or w ~= old.width or h ~= old.height then
+                    current.sizes[tipFrame] = { width = w, height = h }
+                    current.layoutStable = now
+                end
+            end
         end
     end
 
     function AnchorPlacementEngine.revealWaitingTooltip(now)
         local current = wait
         if not current then return end
+        local block = ns.Block
+        local measureItem = current.measureItem and current.item and block
         if not current.prepared then
+            if measureItem then
+                for _, rec in ipairs(held[GameTooltip] or {}) do
+                    if rec[1] == "tooltip:block" and rec[4] == "item" then
+                        block.SeedItemWidth(GameTooltip, rec[5])
+                        break
+                    end
+                end
+            end
             applyHeldSignals()
             if wait ~= current then return end
             current.prepared = true
@@ -1457,9 +1516,42 @@ do
             -- Held rows can change the measured size as they are added.
             noteWaitLayout(current, now)
             local waited = now - current.layoutStarted
-            local block = current.item and ns.Block and ns.Block.Get(GameTooltip)
-            if block and block.waiting and waited < ITEM_PROVIDER_WAIT then return end
+            -- (an item waits for any loading place; a unit, object or spell for the background answers being
+            -- worked out for it - not for what waits on the server, as a player's talents: 2026-12-12 dev check,
+            -- a creature's row came 39 ms after its tooltip showed)
+            local providers = ns.Providers
+            if block and waited < ITEM_PROVIDER_WAIT then
+                for _, tipFrame in ipairs(DELAY_TIPS) do
+                    if tipFrame == GameTooltip or measureItem then
+                        local state = block.Get(tipFrame)
+                        if state and state.waiting and tipFrame:IsShown() and (current.item
+                            or (providers and providers.Busy and state.ctx and providers.Busy(state.ctx.subject))) then
+                            return
+                        end
+                    end
+                end
+            end
             if now - current.layoutStable < LAYOUT_QUIET and waited < LAYOUT_WAIT then return end
+        end
+        if measureItem and not current.finalLayout then
+            current.finalLayout = true
+            AnchorPlacementEngine.repairComparisons(GameTooltip)
+            for _, tipFrame in ipairs(DELAY_TIPS) do
+                local state = block.Get(tipFrame)
+                if state and tipFrame:IsShown() then
+                    block.NoteSeen(state, true)
+                    block.Relayout(state, true)
+                end
+            end
+            -- The client may apply the resulting minimum width on the next draw.
+            -- Give that frame to the hidden tooltip, before capturing a visible layout.
+            return
+        end
+        -- (a width our rows asked for while it was invisible: laid out before it shows)
+        if block and block.FlushRelayout then
+            for _, tipFrame in ipairs(DELAY_TIPS) do
+                if tipFrame:IsShown() then block.FlushRelayout(tipFrame) end
+            end
         end
         local follows, refresh = AnchorPlacementEngine.isFollowing, AnchorPlacementEngine.refreshCursorTooltipPosition
         if follows and refresh and follows(GameTooltip) then
@@ -1469,7 +1561,6 @@ do
         end
         shownOwner = current.owner
         release()
-        local block = ns.Block
         if block then
             for _, tipFrame in ipairs(DELAY_TIPS) do
                 local st = block.Get(tipFrame)
@@ -1511,6 +1602,18 @@ do
             if wait then release() end
             return
         end
+        if ownerFrame ~= nil and ownerFrame == skipOwner then
+            local measureItem = skipItem and delay > 0
+            skipOwner, skipItem = nil, nil
+            if measureItem then
+                beginWait(ownerFrame, GetTime(), 0, true)
+                return
+            elseif delay > 0 then
+                if wait then release() end
+                shownOwner = ownerFrame
+                return
+            end
+        end
         if delay <= 0 then
             if wait and (wait.owner ~= ownerFrame or not (wait.loading or wait.loadingSet)) then release() end
             if shownOwner ~= ownerFrame or GetTime() - hiddenAt >= REFILL_GAP and not tipFrame:IsShown() then
@@ -1518,18 +1621,12 @@ do
             end
             return
         end
-        if ownerFrame ~= nil and ownerFrame == skipOwner then
-            skipOwner = nil
-            if wait then release() end
-            shownOwner = ownerFrame
-            return
-        end
         local now = GetTime()
         local refill = ownerFrame ~= nil and (tipFrame:IsShown() or now - hiddenAt < REFILL_GAP)
         if refill and wait and wait.owner == ownerFrame then                 -- still waiting: same wait
             wait.refills = true
             -- this fill is near the end of the wait: it adds the lines in their place
-            if now - wait.since >= delay - OPEN_BEFORE then wait.open = true end
+            if not wait.measureItem and now - wait.since >= delay - OPEN_BEFORE then wait.open = true end
             return
         end
         if refill and not wait and shownOwner == ownerFrame then return end  -- already shown: stays
@@ -1632,7 +1729,7 @@ do
         local now = GetTime()
         -- Count a stable native layout during the configured hover delay too.
         if wait.settling or wait.loading then noteWaitLayout(wait, now) end
-        local waited, delay = now - wait.since, TooltipEngine.ShowDelay()
+        local waited, delay = now - wait.since, wait.skipDelay and 0 or TooltipEngine.ShowDelay()
         if waited >= delay then
             local loading = TooltipEngine.IsItemLoading
             if wait.loading and loading and loading(GameTooltip) then
@@ -1643,7 +1740,7 @@ do
             if wait.loadingSet and loadingSet and loadingSet(GameTooltip) and waited < SET_LOAD_WAIT then return end
             -- a tooltip the game fills again waits for that fill (held lines would go below the rows
             -- the game and other addons add after them, and move back up at its next fill)
-            if wait.refills and heldLeft() and waited < delay + LATE_FILL then return end
+            if wait.refills and not wait.measureItem and heldLeft() and waited < delay + LATE_FILL then return end
             AnchorPlacementEngine.revealWaitingTooltip(now)
         end
     end)
