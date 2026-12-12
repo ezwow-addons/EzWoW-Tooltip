@@ -32,6 +32,7 @@
 ## OptionalDeps: Blizzard_PTRFeedback, EzWoW-Data
 
 Libs\EzWoWGamePad\GamePad.lua
+Libs\EzWoWSkin\Skin.lua
 Libs\EzWoWShare\Share.lua
 Libs\EzWoWKit\Kit.lua
 Core\Platform.lua

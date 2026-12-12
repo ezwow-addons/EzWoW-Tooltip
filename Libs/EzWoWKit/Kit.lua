@@ -37,7 +37,7 @@ local unpack = unpack or table.unpack
 local co_create, co_resume, co_status, co_running, co_yield =
     coroutine.create, coroutine.resume, coroutine.status, coroutine.running, coroutine.yield
 
-local LIB_VERSION = 1
+local LIB_VERSION = 2
 
 -- one table for every copy, so a newer copy loaded later updates the
 -- functions the older addons already hold
@@ -778,7 +778,15 @@ function lib.Job(key, fn, opts)
         combatBudget = opts and budget(readOpt(opts, "combatBudget")) or nil,
         done = type(done) == "function" and done or nil,
     }
-    SC.jobs[#SC.jobs + 1] = job
+    -- Interactive work should not wait behind a full catalog rebuild.
+    job.interactive = opts and readOpt(opts, "interactive") == true
+    if job.interactive and not SC.running then
+        local i = 1
+        while SC.jobs[i] and SC.jobs[i].interactive do i = i + 1 end
+        table.insert(SC.jobs, i, job)
+    else
+        SC.jobs[#SC.jobs + 1] = job
+    end
     if key ~= nil then SC.jobKeys[key] = job end
     wake()
     return true
@@ -831,6 +839,8 @@ local function runJobs()
     local combat = lib.InCombat()
     local cap = 0
     for i = 1, #jobs do cap = max(cap, budgetOf(jobs[i], combat)) end
+    local share = _G.EzWoW_Share
+    if share and share.WorkBudget then cap = min(cap, share.WorkBudget("kit", combat)) end
     local stop = clockMs() + cap
     local i = 1
     while SC.jobs[i] do

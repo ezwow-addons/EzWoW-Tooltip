@@ -60,7 +60,7 @@ ns.Providers = Providers
 Providers.API = 1
 Providers.PENDING = setmetatable({}, { __tostring = function() return "EzWoW-Tooltip:PENDING" end })
 Providers.MAX_ROWS = 40          -- rows of one provider for one thing
-Providers.CACHE_MAX = 400        -- things kept per provider (then the cache starts over)
+Providers.CACHE_MAX = 192        -- bounded, one replacement at a time
 Providers.ERRORS_OFF = 3
 Providers.DEFAULT_BUDGET = 2     -- ms per answer
 Providers.STRIKE_FACTOR = 1.5    -- an answer over budget x this is a strike
@@ -86,7 +86,7 @@ local byId = {}
 local byKind = {}        -- kind -> providers in slot order
 local serial = 0
 local loggedIn = false
-local asyncQueue, asyncKeys = {}, {}
+local asyncQueue, asyncHead, asyncTail = {}, 1, 0
 
 local function slotIndex(kind, slot)
     if type(slot) == "number" then return slot end
@@ -177,9 +177,11 @@ function Providers.Register(spec)
     e.budgetMs = Kit.Num(field(spec, "budgetMs")) or Providers.DEFAULT_BUDGET
     e.combatSafe = field(spec, "combatSafe") ~= false
     e.growOnce = field(spec, "growOnce") == true
+    e.deferFor = type(field(spec, "deferFor")) == "function"
     e.errors, e.strikes, e.async, e.disabled = 0, 0, false, false
     e.cache, e.cacheN, e.bump = {}, 0, e.bump + 1
     e.last, e.lastN = {}, 0
+    e.lastKeys, e.lastCursor, e.cacheKeys, e.cacheCursor = {}, 0, {}, 0
     e.prepared, e.preparing = false, false
     local covers = field(spec, "covers")
     e.coversSet = nil
@@ -261,7 +263,7 @@ end
 function Providers.Invalidate(id)
     local e = byId[id]
     if not e then return false end
-    e.cache, e.cacheN = {}, 0
+    e.cache, e.cacheN, e.cacheKeys, e.cacheCursor = {}, 0, {}, 0
     if ns.Block then ns.Block.RefreshAll() end
     return true
 end
@@ -369,8 +371,12 @@ local function dropNameRows(e, state, rows)
 end
 
 local function store(e, key, ver, state, rows)
-    if e.cacheN >= Providers.CACHE_MAX then e.cache, e.cacheN = {}, 0 end
-    if not e.cache[key] then e.cacheN = e.cacheN + 1 end
+    if not e.cache[key] then
+        e.cacheCursor = e.cacheCursor % Providers.CACHE_MAX + 1
+        local old = e.cacheKeys[e.cacheCursor]
+        if old then e.cache[old] = nil else e.cacheN = e.cacheN + 1 end
+        e.cacheKeys[e.cacheCursor] = key
+    end
     e.cache[key] = { ver = ver, state = state, rows = rows }
 end
 
@@ -413,39 +419,51 @@ local function compute(e, ctx, key, ver)
     return state, rows
 end
 
+-- One outstanding request per provider and tooltip. A quick sweep over many
+-- slots replaces the context in place. A second tooltip can still need the
+-- first item's answer when the main tooltip has moved on.
 local function asyncJob()
-    while asyncQueue[1] do
-        local job = table.remove(asyncQueue, 1)
-        asyncKeys[job.key] = nil
-        local e = job.e
-        if not e.disabled then
-            local state = compute(e, job.ctx, job.cacheKey, job.ver)
-            if state ~= "pending" and ns.Block then ns.Block.RefreshSubject(job.ctx.subject) end
+    while asyncHead <= asyncTail do
+        local job = asyncQueue[asyncHead]
+        asyncQueue[asyncHead], asyncHead = nil, asyncHead + 1
+        local e, ctx = job.e, job.ctx
+        e.queued[ctx.tip or e] = nil
+        local st = ctx.tip and ns.Block and ns.Block.Get(ctx.tip)
+        if not e.disabled and e.spec == job.spec and (not st or st.ctx == ctx) then
+            local hit = e.cache[job.cacheKey]
+            if job.cache == e.cache and job.ver == versionOf(e, ctx) and not (hit and hit.ver == job.ver) then
+                local state = compute(e, ctx, job.cacheKey, job.ver)
+                if state ~= "pending" and ns.Block then ns.Block.RefreshSubject(ctx.subject) end
+            elseif ns.Block then
+                ns.Block.RefreshSubject(ctx.subject)
+            end
         end
         Kit.Pause()
     end
+    asyncHead, asyncTail = 1, 0
 end
 
 local function queueAsync(e, ctx, key, ver)
-    local k = e.id .. "\1" .. key
-    local queued = asyncKeys[k]
-    if queued then
-        -- A native refill may already have supplied the rows that the queued context lacked.
-        queued.ctx, queued.ver = ctx, ver
-        return
+    e.queued = e.queued or {}
+    local owner = ctx.tip or e
+    local job = e.queued[owner]
+    if not job then
+        job = { e = e }
+        e.queued[owner] = job
+        asyncTail = asyncTail + 1
+        asyncQueue[asyncTail] = job
     end
-    local job = { e = e, ctx = ctx, cacheKey = key, ver = ver, key = k }
-    asyncKeys[k] = job
-    asyncQueue[#asyncQueue + 1] = job
+    job.ctx, job.cacheKey, job.ver, job.spec, job.cache = ctx, key, ver, e.spec, e.cache
     if not Kit.JobBusy("EzWoW-Tooltip:async") then
-        Kit.Job("EzWoW-Tooltip:async", asyncJob, { budget = 3, combatBudget = 1 })
+        Kit.Job("EzWoW-Tooltip:async", asyncJob, { budget = 1, combatBudget = 0.45, interactive = true })
     end
 end
 
 -- a background answer for this thing is still queued or being worked out (the show delay waits for it)
 function Providers.Busy(subject)
     if subject == nil then return false end
-    for _, job in ipairs(asyncQueue) do
+    for i = asyncHead, asyncTail do
+        local job = asyncQueue[i]
         if job.ctx and job.ctx.subject == subject and not job.e.disabled then return true end
     end
     return false
@@ -462,7 +480,7 @@ end
 -----------------------------------------------------------------------------
 -- The last answer per thing (any version, Shift or not): shown while a new one is worked out
 -----------------------------------------------------------------------------
-Providers.LAST_MAX = 400
+Providers.LAST_MAX = 192
 local NOTHING = {}       -- the last answer was "no rows"
 
 -- (the thing with its variant, and the thing alone: a one-line "retrieving" fill may come without its link)
@@ -485,16 +503,10 @@ Providers.LoadingIn = loadingIn
 local function rememberAt(e, k, rows)
     e.last = e.last or {}
     if e.last[k] == nil then
-        e.lastN = (e.lastN or 0) + 1
-        if e.lastN > Providers.LAST_MAX then
-            -- (starts over, keeping the things a tooltip shows now)
-            local shownNow = ns.Block and ns.Block.ShownSubjects and ns.Block.ShownSubjects() or {}
-            local keep, n = {}, 0
-            for key, r in pairs(e.last) do
-                if shownNow[key:match("^[^|]*")] then keep[key], n = r, n + 1 end
-            end
-            e.last, e.lastN = keep, n + 1
-        end
+        e.lastCursor = e.lastCursor % Providers.LAST_MAX + 1
+        local old = e.lastKeys[e.lastCursor]
+        if old then e.last[old] = nil else e.lastN = e.lastN + 1 end
+        e.lastKeys[e.lastCursor] = k
     end
     e.last[k] = rows
 end
@@ -531,7 +543,8 @@ function Providers.Run(e, ctx)
     local key, ver = cacheKey(ctx), versionOf(e, ctx)
     local hit = e.cache[key]
     if hit and hit.ver == ver then return settle(e, ctx, hit.state, hit.rows) end
-    if e.async or (not e.combatSafe and Kit.InCombat()) then
+    local defer = e.deferFor and call(e, "deferFor", ctx)
+    if Kit.Bool(defer) == true or e.async or (not e.combatSafe and Kit.InCombat()) then
         queueAsync(e, ctx, key, ver)
         return settle(e, ctx, "pending")
     end

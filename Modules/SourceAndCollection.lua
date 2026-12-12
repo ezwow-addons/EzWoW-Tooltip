@@ -175,7 +175,21 @@ end
 -- live names: id -> name, or false (not known; tried again after LIVE_RETRY seconds)
 local live = { npc = {}, quest = {} }
 local liveRetry = { npc = {}, quest = {} }
-local liveQueue, liveQueued = {}, {}
+-- Keep positive and negative results in the same bounded cache. Retrying an
+-- expired name updates the existing slot. Eviction also clears its deadline.
+local LIVE_LIMIT, LIVE_BACKLOG = 512, 256
+local liveOrder = { npc = { cursor = 0 }, quest = { cursor = 0 } }
+local function rememberLive(kind, id, value, retry)
+    local values, deadlines, order = live[kind], liveRetry[kind], liveOrder[kind]
+    if values[id] == nil then
+        local i = order.cursor % LIVE_LIMIT + 1
+        local old = order[i]
+        if old then values[old], deadlines[old] = nil, nil end
+        order.cursor, order[i] = i, id
+    end
+    values[id], deadlines[id] = value, retry
+end
+local liveQueue, liveQueued, head, count = {}, {}, 1, 0
 local LIVE_JOB = "EzWoW-Tooltip:names"
 
 local function liveLink(kind, id)
@@ -196,16 +210,18 @@ end
 
 local function liveJob()
     local got = 0
-    while liveQueue[1] do
-        local entry = table.remove(liveQueue, 1)
+    while count > 0 do
+        local entry = liveQueue[head]
+        liveQueue[head] = nil
+        head, count = head % LIVE_BACKLOG + 1, count - 1
         local kind, id = entry[1], entry[2]
         liveQueued[kind .. id] = nil
-        local name = DropSourceInspector.resolveLive(kind, id)
-        if name then
-            live[kind][id] = name
-        else
-            live[kind][id] = false
-            liveRetry[kind][id] = now() + LIVE_RETRY
+        -- The quest log may have supplied a title while this was queued.
+        if type(live[kind][id]) ~= "string" then
+            local name = DropSourceInspector.resolveLive(kind, id)
+            local retry
+            if not name then retry = now() + LIVE_RETRY end
+            rememberLive(kind, id, name or false, retry)
         end
         got = got + 1
         if got % 8 == 0 then Items.BumpSoon("names") end
@@ -219,12 +235,15 @@ local function queueLive(kind, id)
     local state = live[kind][id]
     if state == false and now() < (liveRetry[kind][id] or 0) then return false end
     if type(_G.C_TooltipInfo) ~= "table" or type(_G.C_TooltipInfo.GetHyperlink) ~= "function" then
-        live[kind][id] = false
-        liveRetry[kind][id] = math.huge
+        rememberLive(kind, id, false, now() + LIVE_RETRY)
         return false
     end
+    -- A full queue will trigger a refresh as it drains. Never mark a skipped
+    -- request as queued, so the next visible lookup can submit it again.
+    if count == LIVE_BACKLOG then return false end
     liveQueued[key] = true
-    liveQueue[#liveQueue + 1] = { kind, id }
+    liveQueue[(head + count - 1) % LIVE_BACKLOG + 1] = { kind, id }
+    count = count + 1
     if not Kit.JobBusy(LIVE_JOB) then
         Kit.Job(LIVE_JOB, liveJob, { budget = 2, combatBudget = 1, done = function() Items.BumpSoon("names") end })
     end
@@ -266,7 +285,7 @@ function DropSourceInspector.questName(questID)
         local ok, title = pcall(log.GetTitleForQuestID, questID)
         title = ok and plainName(title) or nil
         if title then
-            live.quest[questID] = title
+            rememberLive("quest", questID, title)
             return title, false
         end
     end
@@ -274,7 +293,7 @@ function DropSourceInspector.questName(questID)
         local ok, title = pcall(_G.QuestUtils_GetQuestName, questID)
         title = ok and plainName(title) or nil
         if title then
-            live.quest[questID] = title
+            rememberLive("quest", questID, title)
             return title, false
         end
     end
@@ -507,6 +526,8 @@ local BUILDERS = {
         from = function() return _G.EzWoWMapFinderData end,
         wanted = function() return not (addon.db and addon.db.item and addon.db.item.showDualName == false) end,
         build = function(data)
+            local api = _G.EzWoWMapFinderAPI
+            if api and api.EntityIndex and api.EntityIndex() then return {} end
             local out = { item = {}, npc = {}, quest = {}, object = {} }
             if type(data) ~= "table" then return out end
             for i = 1, #data do
@@ -577,11 +598,12 @@ function DropSourceInspector.buildQuestRewardIndex(seed)
 end
 
 -- (re)made in the background when missing, from another table, or marked changed
+local rewardGeneration = 0
 function DropSourceInspector.Build(name, force)
     local b = BUILDERS[name]
     if not b or building[name] then return false end
     if b.wanted and not b.wanted() then return false end
-    local src = b.from()
+    local src, generation = b.from(), rewardGeneration
     local have = index[name]
     if have and have.from == src and not have.dirty and not force then return false end
     local key = "EzWoW-Tooltip:index:" .. name
@@ -593,7 +615,11 @@ function DropSourceInspector.Build(name, force)
         done = function(ok)
             building[name] = nil
             if ok then
-                index[name] = { value = value, from = src, at = now() }
+                local changed = name == "questRewards" and generation ~= rewardGeneration
+                index[name] = { value = value, from = src, at = now(), dirty = changed }
+                if changed then
+                    Kit.Defer("EzWoW-Tooltip:index-rewards", function() DropSourceInspector.Build(name) end)
+                end
                 Items.Bump("index")
             end
         end,
@@ -654,6 +680,12 @@ end
 
 function DropSourceInspector.resolveEmfEnglishName(kind, id)
     if not id or not _G.EzWoWMapFinderData then return nil end
+    local api = _G.EzWoWMapFinderAPI
+    if api and api.EntityIndex then
+        local all = api.EntityIndex()
+        local e = all and all[kind] and all[kind][id]
+        if e then return e.names and e.names.enUS end
+    end
     local idx = DropSourceInspector.mapFinderEnglishNames()
     return idx and idx[kind] and idx[kind][id]
 end
@@ -1171,7 +1203,7 @@ end
 -- Asked when a fill starts (Core/Tip.lua prefetch, also while the show delay holds our rows), so with the
 -- delay the answer is there when the rows are drawn. A new answer that differs bumps "lines".
 -----------------------------------------------------------------------------
-local sharedMemo, sharedMemoN = {}, 0
+local sharedMemo, sharedMemoN, memoKeys, memoCursor = {}, 0, {}, 0
 local sharedQueue, sharedQueued = {}, {}
 local SHARED_JOB = "EzWoW-Tooltip:sharedLines"
 local NO_LINES = {}
@@ -1203,14 +1235,37 @@ local function linesText(lines)
 end
 
 -- one look-up (the Shift state of now: the library reads it itself)
-local function askShared(kind, arg)
+local function askShared(kind, arg, shift, key)
     local share = shareLib()
     if not share then return end
     local fn = kind == "i" and share.ItemSourceLines or share.RecipeSourceLines
     if type(fn) ~= "function" then return end
-    local key = kind .. tostring(arg) .. (shiftDown() and "s" or "")
     local ver = memoKey()
-    local ok, lines = pcall(fn, arg)
+    local ok, lines
+    if share.LookupVersion then
+        -- The resolver can cross a frame boundary while looking up hundreds
+        -- of names. Resume it outside pcall so Lua 5.1 can yield safely.
+        local worker = coroutine.create(function()
+            if kind == "r" and share.RecipeLinesFor then
+                return share.RecipeLinesFor(shift, coroutine.yield, arg)
+            end
+            return fn(arg, shift, coroutine.yield)
+        end)
+        repeat
+            ok, lines = coroutine.resume(worker)
+            if ok and coroutine.status(worker) ~= "dead" then Kit.Pause() end
+        until not ok or coroutine.status(worker) == "dead"
+    else
+        ok, lines = pcall(fn, arg)
+        if shiftDown() ~= shift then return end
+    end
+    if not ok then return end
+    if ver ~= memoKey() then
+        -- A new directory arrived during a multi-frame answer. Request the
+        -- current version for visible subjects instead of publishing stale rows.
+        Items.BumpSoon("lines")
+        return
+    end
     lines = (ok and type(lines) == "table" and not Kit.IsSecret(lines)) and lines or {}
     local vendor, seenDrop = false, nil
     local first = lines[1]
@@ -1228,8 +1283,12 @@ local function askShared(kind, arg)
         end
     end
     local old = sharedMemo[key]
-    if sharedMemoN > 600 then sharedMemo, sharedMemoN, old = {}, 0, nil end
-    if not old then sharedMemoN = sharedMemoN + 1 end
+    if not old then
+        memoCursor = memoCursor % 384 + 1
+        local expired = memoKeys[memoCursor]
+        if expired then sharedMemo[expired] = nil else sharedMemoN = sharedMemoN + 1 end
+        memoKeys[memoCursor] = key
+    end
     local text = linesText(lines)
     sharedMemo[key] = { ver = ver, lines = lines, vendor = vendor, text = text, seenDrop = seenDrop }
     if not old or old.text ~= text or old.vendor ~= vendor or old.seenDrop ~= seenDrop then Items.BumpSoon("lines") end
@@ -1238,25 +1297,32 @@ end
 local function sharedJob()
     while sharedQueue[1] do
         local e = table.remove(sharedQueue, 1)
+        askShared(e.kind, e.arg, e.shift, e.key)
         sharedQueued[e.key] = nil
-        askShared(e.kind, e.arg)
         Kit.Pause()
     end
 end
 
-local function queueShared(kind, arg, key)
+local function queueShared(kind, arg, key, shift)
     if sharedQueued[key] then return end
     sharedQueued[key] = true
-    sharedQueue[#sharedQueue + 1] = { kind = kind, arg = arg, key = key }
-    if not Kit.JobBusy(SHARED_JOB) then Kit.Job(SHARED_JOB, sharedJob, { budget = 3, combatBudget = 1 }) end
+    if #sharedQueue >= 32 then
+        local stale = table.remove(sharedQueue)
+        sharedQueued[stale.key] = nil
+    end
+    table.insert(sharedQueue, 1, { kind = kind, arg = arg, key = key, shift = shift })
+    if not Kit.JobBusy(SHARED_JOB) then
+        Kit.Job(SHARED_JOB, sharedJob, { budget = 1, combatBudget = 0.45, interactive = true })
+    end
 end
 
 -- lines, vendor (the first line is the shops line), ready (false: nothing worked out yet)
 local function sharedAnswer(kind, arg, shift)
-    local key = kind .. tostring(arg) .. (shift and "s" or "")
+    shift = shift and true or false
+    local key = kind .. (shift and "1" or "0") .. tostring(arg)
     local m = sharedMemo[key]
     if m and m.ver == memoKey() then return m.lines, m.vendor, true, m.seenDrop end
-    queueShared(kind, arg, key)
+    queueShared(kind, arg, key, shift)
     if m then return m.lines, m.vendor, true, m.seenDrop end
     return NO_LINES, false, false
 end
@@ -1909,21 +1975,23 @@ do
     if type(share) == "table" and type(share.RegisterCallback) == "function" then
         share.RegisterCallback("EzWoW-Tooltip:items", function(kinds)
             if type(kinds) ~= "table" then return end
-            -- (notices about map marks and arrows only: nothing the rows read)
-            local onlyMarks = true
-            for k in pairs(kinds) do
-                if k ~= "mapMarks" and k ~= "arrow" and k ~= "mapArrow" then
-                    onlyMarks = false
-                    break
-                end
+            if kinds.rewards or kinds.W then
+                rewardGeneration = rewardGeneration + 1
+                local idx = index.questRewards
+                if idx then idx.dirty = true end
+                Kit.Defer("EzWoW-Tooltip:index-rewards", function() DropSourceInspector.Build("questRewards") end)
             end
-            if onlyMarks then return end
-            -- (the shared lookups are made again a moment after a change: the next asks get the new lines)
-            Items.BumpSoon("share")
-            local idx = index.questRewards
-            if idx then idx.dirty = true end
-            Kit.Defer("EzWoW-Tooltip:index-rewards", function() DropSourceInspector.Build("questRewards") end)
+            if kinds.drops or kinds.vendors or kinds.M or kinds.P or kinds.names or kinds.tooltip then
+                Items.BumpSoon("share")
+            end
         end)
+        if type(share.OnLookupReady) == "function" then
+            share.OnLookupReady("EzWoW-Tooltip:lines", function(name)
+                if name == "drops" or name == "vendors" or name == "scrolls" or name == "npcSpots" then
+                    Items.BumpSoon("share")
+                end
+            end)
+        end
     end
 end
 

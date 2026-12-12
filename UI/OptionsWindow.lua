@@ -929,6 +929,7 @@ function SettingsDialog.prepareStaticMover()
         ns.UIKit:ApplyBackdrop(saframe)
         saframe:SetBackdropColor(unpack(Theme.bg))
         saframe:SetBackdropBorderColor(unpack(Theme.accent))
+        if ns.Skin then ns.Skin.Window(saframe) end
     end
 
     saframe.label = saframe:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
@@ -943,6 +944,7 @@ function SettingsDialog.prepareStaticMover()
         ns.UIKit:ApplyBackdrop(close)
         close:SetBackdropColor(unpack(Theme.bgSub))
         close:SetBackdropBorderColor(unpack(Theme.border))
+        if ns.Skin then ns.Skin.Button(close, "red") end
     end
     local dismissTxt = close:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
     dismissTxt:SetPoint("CENTER", 0, 0)
@@ -1157,6 +1159,7 @@ function SettingsDialog.launchConfigWindow()
         ns.UIKit:ApplyBackdrop(configFrame, 1, 1)
         configFrame:SetBackdropColor(unpack(Theme.bg))
         configFrame:SetBackdropBorderColor(unpack(Theme.border))
+        if ns.Skin then ns.Skin.Window(configFrame) end
     end
     tinsert(UISpecialFrames, "EzWoWTooltipConfig")
 
@@ -1192,6 +1195,7 @@ function SettingsDialog.launchConfigWindow()
     accentLine:SetPoint("BOTTOMLEFT", top, "BOTTOMLEFT", 0, 0)
     accentLine:SetPoint("BOTTOMRIGHT", top, "BOTTOMRIGHT", 0, 0)
     accentLine:SetHeight(2)
+    if ns.Skin then ns.Skin.Header(top, accentLine) end
 
     local titleIcon = top:CreateTexture(nil, "ARTWORK")
     titleIcon:SetSize(28, 28)
@@ -1216,6 +1220,7 @@ function SettingsDialog.launchConfigWindow()
         ns.UIKit:ApplyBackdrop(close)
         close:SetBackdropColor(unpack(Theme.bg))
         close:SetBackdropBorderColor(unpack(Theme.border))
+        if ns.Skin then ns.Skin.Button(close, "red") end
     end
     local dismissTxt = close:CreateFontString(nil, "OVERLAY", "GameFontNormal")
     dismissTxt:SetPoint("CENTER", 0, 0)
@@ -1246,6 +1251,7 @@ function SettingsDialog.launchConfigWindow()
         line:SetColorTexture(0.204, 0.298, 0.357, 0.85)
         line:SetPoint("TOPLEFT", configFrame, "TOPLEFT", coordX, coordY - 18)
         line:SetSize(w, 1)
+        if ns.Skin then ns.Skin.Section(resolvedValue) end
         return resolvedValue
     end
 
@@ -1258,6 +1264,7 @@ function SettingsDialog.launchConfigWindow()
             ns.UIKit:ApplyBackdrop(buttonWidget)
             buttonWidget:SetBackdropColor(unpack(Theme.bgSub))
             buttonWidget:SetBackdropBorderColor(unpack(buttonWidget.isAccent and Theme.accent or Theme.border))
+            if ns.Skin then ns.Skin.Button(buttonWidget, isAccent and "green") end
         end
         local formatLocalizedLabel = buttonWidget:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
         formatLocalizedLabel:SetPoint("CENTER")
@@ -1294,6 +1301,7 @@ function SettingsDialog.launchConfigWindow()
     -- disabled, shows the owner's value (ownerRead) and says where to change it.
     local function createStyledCheckbox(coordX, coordY, maxW, localeKey, readOptionValue, writeOptionValue, ownerAddon, ownerRead)
         local themeColor = CreateFrame("CheckButton", nil, configFrame, "UICheckButtonTemplate")
+        if ns.Skin then ns.Skin.Check(themeColor) end
         themeColor:SetSize(24, 24)
         themeColor:SetPoint("TOPLEFT", coordX, coordY)
         if themeColor.SetMotionScriptsWhileDisabled then themeColor:SetMotionScriptsWhileDisabled(true) end
@@ -1353,6 +1361,7 @@ function SettingsDialog.launchConfigWindow()
                 ns.UIKit:ApplyBackdrop(actionBtn)
                 actionBtn:SetBackdropColor(unpack(Theme.bgSub))
                 actionBtn:SetBackdropBorderColor(unpack(Theme.border))
+                if ns.Skin then ns.Skin.Button(actionBtn) end
             end
             local displayText = actionBtn:CreateFontString(nil, "OVERLAY", "GameFontNormal")
             displayText:SetPoint("CENTER", 0, 0)
@@ -1738,6 +1747,7 @@ function SettingsDialog.launchConfigWindow()
                 ns.UIKit:ApplyBackdrop(copyBox)
                 copyBox:SetBackdropColor(unpack(Theme.bg))
                 copyBox:SetBackdropBorderColor(unpack(Theme.accent))
+                if ns.Skin then ns.Skin.Window(copyBox) end
             end
             local lbl = copyBox:CreateFontString(nil, "OVERLAY", "GameFontNormal")
             lbl:SetPoint("TOP", 0, -14)
@@ -1751,6 +1761,7 @@ function SettingsDialog.launchConfigWindow()
                 ns.UIKit:ApplyBackdrop(edit)
                 edit:SetBackdropColor(0.047, 0.067, 0.086, 0.96)
                 edit:SetBackdropBorderColor(unpack(Theme.border))
+                if ns.Skin then ns.Skin.Input(edit) end
             end
             edit:SetFontObject(ChatFontNormal)
             edit:SetTextColor(unpack(Theme.text))
@@ -1775,6 +1786,7 @@ function SettingsDialog.launchConfigWindow()
                 ns.UIKit:ApplyBackdrop(cClose)
                 cClose:SetBackdropColor(unpack(Theme.bgSub))
                 cClose:SetBackdropBorderColor(unpack(Theme.border))
+                if ns.Skin then ns.Skin.Button(cClose, "red") end
             end
             local cCloseTxt = cClose:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
             cCloseTxt:SetPoint("CENTER", 0, 0)
@@ -1831,6 +1843,7 @@ function SettingsDialog.launchConfigWindow()
             SettingsDialog.fitFontStringToWidth(item.lbl, SettingsDialog.resolveOptionsLocaleText(item.localeKey), 112, 11, 9)
             local active = hasCursorMode and (item.key == activeDir)
             item.btn.isActive = active
+            if ns.Skin then ns.Skin.Select(item.btn, active) end
             if item.btn.SetBackdropColor then
                 if active then
                     item.btn:SetBackdropColor(0.14, 0.22, 0.17, 1)
@@ -1919,6 +1932,7 @@ function SettingsDialog.registerBlizzardOptions()
         ns.UIKit:ApplyBackdrop(launchBtn)
         launchBtn:SetBackdropColor(0.14, 0.22, 0.14, 0.96)
         launchBtn:SetBackdropBorderColor(unpack(Theme.accent))
+        if ns.Skin then ns.Skin.Button(launchBtn, "green") end
     end
     launchBtn.label = launchBtn:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
     launchBtn.label:SetPoint("CENTER")

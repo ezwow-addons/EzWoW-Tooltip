@@ -1329,6 +1329,28 @@ do
     local LAYOUT_QUIET = 0.045
     local LAYOUT_WAIT = 0.16
     local ITEM_PROVIDER_WAIT = 0.19
+    local SPELL_REFILL_WAIT = 0.12
+    local merchantRows, merchantOrder, merchantCursor = {}, {}, 0
+
+    -- A repeated visit can initially omit a native use line even when the
+    -- spell is already cached. Remember counts only, never copy native text.
+    local function watchMerchant(current, owner, data)
+        if type(data) ~= "table" or Kit.IsSecret(data) or type(owner) ~= "table" then return end
+        local ok, name = Kit.SafeCall(owner.GetName, owner)
+        name = ok and Kit.Str(name)
+        if not name or not name:match("^MerchantItem%d+ItemButton$") then return end
+        local id = Kit.Num(data.id)
+        if not id or id <= 0 or Kit.IsSecret(data.lines) or type(data.lines) ~= "table" then return end
+        local n, expected = #data.lines, merchantRows[id]
+        if not expected then
+            merchantCursor = merchantCursor % 128 + 1
+            local old = merchantOrder[merchantCursor]
+            if old then merchantRows[old] = nil end
+            merchantOrder[merchantCursor] = id
+        end
+        merchantRows[id] = math.max(n, expected or 0)
+        if current then current.shortMerchant = expected and n < expected end
+    end
     local wait = nil               -- { owner, since, refills, open } while the tooltip waits
     local shownOwner, hiddenAt = nil, 0
     local expiredItemOwner, expiredItemKey
@@ -1444,7 +1466,10 @@ do
                 beginWait(owner, GetTime(), delay)
             end
         end
+        if kind == "item" then watchMerchant(wait and wait.owner == owner and wait, owner, data) end
         if wait and wait.owner == owner then
+            wait.fill = (wait.fill or 0) + 1
+            if kind ~= "item" then wait.shortMerchant, wait.spellFill = nil, nil end
             wait.unit, wait.item = kind == "unit", kind == "item"
             wait.settling = wait.unit or wait.item or kind == "object" or kind == "spell"
             wait.subject = worldSubject
@@ -1493,11 +1518,7 @@ do
         end
     end
 
-    function AnchorPlacementEngine.revealWaitingTooltip(now)
-        local current = wait
-        if not current then return end
-        local block = ns.Block
-        local measureItem = current.measureItem and current.item and block
+    local function prepareRows(current, block, measureItem)
         if not current.prepared then
             if measureItem then
                 for _, rec in ipairs(held[GameTooltip] or {}) do
@@ -1511,6 +1532,15 @@ do
             if wait ~= current then return end
             current.prepared = true
         end
+    end
+
+    function AnchorPlacementEngine.revealWaitingTooltip(now)
+        local current = wait
+        if not current then return end
+        local block = ns.Block
+        local measureItem = current.measureItem and current.item and block
+        prepareRows(current, block, measureItem)
+        if wait ~= current then return end
         if current.settling or current.loading then
             current.layoutStarted = current.layoutStarted or now
             -- Held rows can change the measured size as they are added.
@@ -1668,7 +1698,8 @@ do
                 end
                 AnchorPlacementEngine.refreshCursorTooltipPosition()
             end
-            local loading = TooltipEngine.IsItemLoading and TooltipEngine.IsItemLoading(self)
+            local loading, reason
+            if TooltipEngine.IsItemLoading then loading, reason = TooltipEngine.IsItemLoading(self) end
             local loadingSet = TooltipEngine.IsSetLoading and TooltipEngine.IsSetLoading(self)
             if loading or loadingSet then
                 local key = loading and loadingItemKey(self) or nil
@@ -1679,6 +1710,9 @@ do
                     beginWait(owner, GetTime(), 0)
                 end
                 if wait then
+                    if reason == "spell" then
+                        wait.spellFill, wait.spellReadyAt = wait.fill or 0, nil
+                    end
                     wait.loading = wait.loading or loading
                     wait.loadingKey = key or wait.loadingKey
                     wait.loadingSet = wait.loadingSet or loadingSet
@@ -1730,12 +1764,24 @@ do
         -- Count a stable native layout during the configured hover delay too.
         if wait.settling or wait.loading then noteWaitLayout(wait, now) end
         local waited, delay = now - wait.since, wait.skipDelay and 0 or TooltipEngine.ShowDelay()
+        if waited < delay and wait.item and not wait.prepared and not wait.loading and not wait.loadingSet
+            and not wait.refills and held[GameTooltip] and delay - waited <= OPEN_BEFORE then
+            prepareRows(wait, ns.Block, wait.measureItem and ns.Block)
+            return
+        end
         if waited >= delay then
             local loading = TooltipEngine.IsItemLoading
             if wait.loading and loading and loading(GameTooltip) then
                 if waited < ITEM_LOAD_WAIT then return end
                 expiredItemOwner, expiredItemKey = wait.owner, wait.loadingKey
             end
+            -- A cache notification may precede the native tooltip refill.
+            -- Wait for that fill only after observing an unresolved spell.
+            if wait.spellFill and wait.spellFill == (wait.fill or 0) and waited < ITEM_LOAD_WAIT then
+                wait.spellReadyAt = wait.spellReadyAt or now
+                if now - wait.spellReadyAt < SPELL_REFILL_WAIT then return end
+            end
+            if wait.shortMerchant and waited < math.max(delay, 0.18) then return end
             local loadingSet = TooltipEngine.IsSetLoading
             if wait.loadingSet and loadingSet and loadingSet(GameTooltip) and waited < SET_LOAD_WAIT then return end
             -- a tooltip the game fills again waits for that fill (held lines would go below the rows

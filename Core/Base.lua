@@ -997,7 +997,7 @@ end
 -- after the tooltip showed, 216x210 -> 245x251). The spell is asked for, and the show delay waits for that
 -- fill like for the one-line answer; a spell that does not come within SPELL_GIVE_UP is not waited for again.
 local SPELL_GIVE_UP = 0.6
-local spellAsked = {}                            -- spell ID -> when it was first asked for
+local spellAsked, spellOrder, spellCursor = {}, {}, 0
 TooltipEngine.spellWaits = { count = 0 }         -- how often the show delay waited for a use spell (dev check)
 
 function TooltipEngine.ItemSpellLoading(data)
@@ -1017,7 +1017,9 @@ function TooltipEngine.ItemSpellLoading(data)
     local now = GetTime and GetTime() or 0
     local first = spellAsked[spellID]
     if not first then
-        spellAsked[spellID] = now
+        spellCursor = spellCursor % 256 + 1
+        if spellOrder[spellCursor] then spellAsked[spellOrder[spellCursor]] = nil end
+        spellOrder[spellCursor], spellAsked[spellID] = spellID, now
         local waits = TooltipEngine.spellWaits
         waits.count, waits.at, waits.item, waits.spell = waits.count + 1, now, id, spellID
         if type(spellAPI.RequestLoadSpellData) == "function" then pcall(spellAPI.RequestLoadSpellData, spellID) end
@@ -1034,7 +1036,7 @@ function TooltipEngine.IsItemLoading(tipFrame)
     local ok, data = pcall(getter, tipFrame)
     data = ok and PlatformBridge.nosecret(data)
     if type(data) ~= "table" then return false end
-    if TooltipEngine.ItemSpellLoading(data) then return true end
+    if TooltipEngine.ItemSpellLoading(data) then return true, "spell" end
     if type(PlatformBridge.nosecret(data.lines)) ~= "table" then return false end
     local first = PlatformBridge.nosecret(data.lines[1])
     if type(first) ~= "table" or not isStubRow(PlatformBridge.nosecret(first.leftText)) then return false end

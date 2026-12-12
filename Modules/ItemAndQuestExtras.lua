@@ -899,6 +899,10 @@ end
 
 register({
     id = "EzWoW-Tooltip:craftcost", kinds = "item", slot = "craftcost",
+    deferFor = function(ctx)
+        local pr = _G.EzWoW_ProfessionRecipes
+        return pr and pr.HasCraftCost and pr.HasCraftCost("item", ctx.id)
+    end,
     listens = { "auction" },
     enabled = function() return prCraftCost() ~= nil end,
     version = function() return bucket(10) end,
@@ -955,6 +959,10 @@ register({
 -- 2026-12-05 user: "마법부여 제작 비용이 안나오네")
 register({
     id = "EzWoW-Tooltip:spellcraftcost", kinds = "spell", slot = "craftcost",
+    deferFor = function(ctx)
+        local pr = _G.EzWoW_ProfessionRecipes
+        return pr and pr.HasCraftCost and pr.HasCraftCost("spell", ctx.id)
+    end,
     listens = { "auction" },
     enabled = function()
         local pr = _G.EzWoW_ProfessionRecipes
